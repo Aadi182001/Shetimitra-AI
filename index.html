@@ -1,0 +1,383 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>ShetiMitra AI – Smart Farming Assistant</title>
+  </head>
+  <body>
+    <div id="app">
+      <!-- 1. Header: Branding, Simulation/Hardware Selector, Language Toggle -->
+      <header class="topbar">
+        <div class="brand">
+          <div class="brand-logo" aria-hidden="true">🌱</div>
+          <div>
+            <h1 id="txt-app-title">ShetiMitra AI</h1>
+            <p id="txt-app-subtitle" class="subtitle">Smart Farming Assistant</p>
+          </div>
+        </div>
+
+        <div class="topbar-controls">
+          <div class="mode-pill-switch" role="group" aria-label="Application Mode">
+            <button id="btn-app-sim" class="app-mode-btn active" type="button">
+              <span id="txt-app-sim">Simulation Mode</span>
+            </button>
+            <button id="btn-app-hw" class="app-mode-btn" type="button">
+              <span id="txt-app-hw">Hardware Mode</span>
+            </button>
+          </div>
+
+          <button id="btn-lang-toggle" class="btn btn-lang" type="button">
+            🌐 <span id="txt-lang-toggle">मराठी</span>
+          </button>
+        </div>
+      </header>
+
+      <main class="container">
+        <!-- Hardware Mode Only: Arduino Connection, Emergency Stop & Safety Info -->
+        <section id="hardware-panel" class="card hardware-card hidden" aria-label="Arduino Hardware Controls">
+          <div class="hardware-row">
+            <div class="hardware-status-group">
+              <h2>🔌 <span id="txt-hw-panel-title">Arduino Hardware &amp; Safety</span></h2>
+              <span id="arduino-conn-pill" class="badge badge-neutral">Arduino Not Connected</span>
+            </div>
+
+            <div class="hardware-actions">
+              <button id="btn-arduino-connect" class="btn btn-outline-blue" type="button">
+                <span id="txt-connect-arduino">Connect Arduino (USB)</span>
+              </button>
+              <button id="btn-emergency-stop" class="btn btn-emergency" type="button">
+                🛑 <span id="txt-emergency-stop">EMERGENCY STOP</span>
+              </button>
+            </div>
+          </div>
+
+          <div id="emergency-banner" class="emergency-banner hidden" role="alert">
+            <span id="txt-emergency-banner">
+              SAFETY HALT ACTIVE: Physical pump is locked OFF. Clear safety halt before running irrigation.
+            </span>
+            <button id="btn-clear-emergency" class="btn btn-light-danger" type="button">
+              <span id="txt-clear-emergency">Reset Safety Halt</span>
+            </button>
+          </div>
+
+          <p class="safety-note" id="txt-hw-safety-note">
+            Safety: Pump connects via MOSFET driver (Pin D8) with separate power supply. Auto-OFF on USB loss (5s) or 60s max runtime.
+          </p>
+        </section>
+
+        <!-- 2. Compact Farm Profile -->
+        <section class="card profile-card">
+          <div class="card-header-row">
+            <h2>🌾 <span id="txt-farm-profile-title">Farm Profile</span></h2>
+            <span id="badge-pref-mode" class="pill pill-mode suggestion">Suggestion Mode</span>
+          </div>
+
+          <div class="profile-grid">
+            <div class="form-group">
+              <label id="txt-crop-label" for="select-crop">Crop</label>
+              <select id="select-crop"></select>
+            </div>
+
+            <div class="form-group">
+              <label id="txt-soil-label" for="select-soil">Soil Type</label>
+              <select id="select-soil"></select>
+            </div>
+
+            <div class="form-group">
+              <label id="txt-stage-label" for="select-stage">Growth Stage</label>
+              <select id="select-stage"></select>
+            </div>
+
+            <div class="form-group">
+              <label id="txt-location-label" for="input-location">Village / City</label>
+              <div class="input-row">
+                <input id="input-location" type="text" placeholder="e.g., Pune, Nashik, Akola" />
+                <button id="btn-fetch-weather" class="btn btn-primary" type="button">
+                  <span id="txt-fetch-weather">Get Weather</span>
+                </button>
+              </div>
+              <p id="weather-error-msg" class="inline-error hidden"></p>
+            </div>
+          </div>
+
+          <!-- Separate Irrigation Preference: Suggestion (default) vs Automatic -->
+          <div class="pref-row">
+            <span id="txt-opmode-label" class="pref-label">Irrigation Preference</span>
+            <div class="mode-switch-group">
+              <button id="btn-mode-suggestion" class="mode-option active" type="button">
+                <strong id="txt-mode-sug-btn">Suggestion Mode</strong>
+                <small id="txt-mode-sug-desc">Asks farmer approval before starting pump</small>
+              </button>
+              <button id="btn-mode-auto" class="mode-option" type="button">
+                <strong id="txt-mode-auto-btn">Automatic AI Mode</strong>
+                <small id="txt-mode-auto-desc">Starts pump automatically when safe</small>
+              </button>
+            </div>
+          </div>
+
+          <p class="info-note" id="txt-soil-disclaimer">
+            Soil type is entered by the farmer. The moisture sensor measures water level only — not soil quality, pH, or nutrients.
+          </p>
+
+          <!-- Advanced Settings & Technical Details (Timers + Raw ADC hidden here) -->
+          <details class="details-box">
+            <summary id="txt-advanced-title">Advanced Settings &amp; Technical Details</summary>
+            <div class="advanced-grid">
+              <div class="form-group">
+                <label id="txt-irrigation-timer-label" for="input-irrigation-sec">
+                  Irrigation Timer (seconds)
+                </label>
+                <input id="input-irrigation-sec" type="number" min="3" max="60" value="10" />
+              </div>
+
+              <div class="form-group">
+                <label id="txt-refill-timer-label" for="input-refill-sec">
+                  Simulated Well→Lake Fill Timer (seconds)
+                </label>
+                <input id="input-refill-sec" type="number" min="3" max="30" value="6" />
+              </div>
+
+              <div class="tech-box">
+                <small id="txt-tech-threshold-label">Effective Dry / Wet Limits</small>
+                <strong id="val-tech-thresholds">&lt; 39% / ≥ 66%</strong>
+              </div>
+
+              <div class="tech-box">
+                <small id="txt-tech-raw-label">Sensor Raw ADC (Pin A0)</small>
+                <strong id="val-raw-adc">Hardware sensor not connected</strong>
+              </div>
+            </div>
+          </details>
+        </section>
+
+        <!-- 3. Two Clear Cards: Soil Moisture and Weather -->
+        <div class="two-col-grid">
+          <!-- Soil Moisture Card -->
+          <section class="card">
+            <div class="card-header-row">
+              <h2>🪴 <span id="txt-moisture-title">Soil Moisture</span></h2>
+              <span id="badge-sensor-source" class="badge badge-sim">SIMULATED</span>
+            </div>
+
+            <div class="moisture-hero">
+              <div class="moisture-value-wrap">
+                <span id="val-moisture-pct" class="big-metric">22%</span>
+                <span id="val-moisture-status" class="status-pill status-dry">Dry</span>
+              </div>
+              <div class="progress-track" aria-label="Soil Moisture Gauge">
+                <div id="bar-moisture" class="progress-fill" style="width: 22%"></div>
+              </div>
+            </div>
+          </section>
+
+          <!-- Weather Card -->
+          <section class="card">
+            <div class="card-header-row">
+              <h2>⛅ <span id="txt-weather-title">Weather Forecast</span></h2>
+              <span id="badge-weather-source" class="badge badge-live">LIVE WEATHER</span>
+            </div>
+
+            <div class="weather-location-bar">
+              <strong id="val-weather-location">Pune, India</strong>
+              <small><span id="txt-updated-label">Updated</span>: <span id="val-weather-updated">--</span></small>
+            </div>
+
+            <div class="weather-metrics-grid">
+              <div class="metric-box">
+                <small id="txt-temp-label">Temperature</small>
+                <strong id="val-temp">-- °C</strong>
+              </div>
+              <div class="metric-box">
+                <small id="txt-humidity-label">Humidity</small>
+                <strong id="val-humidity">-- %</strong>
+              </div>
+              <div class="metric-box">
+                <small id="txt-rain-prob-label">Rain Chance</small>
+                <strong id="val-rain-prob">-- %</strong>
+              </div>
+              <div class="metric-box">
+                <small id="txt-rain-amount-label">Expected Rain (6h)</small>
+                <strong id="val-rain-mm">-- mm</strong>
+              </div>
+            </div>
+          </section>
+        </div>
+
+        <!-- 4. Prominent AI Recommendation Card + 5. Expandable Explanation -->
+        <section class="card ai-hero-card">
+          <div class="card-header-row">
+            <h2>🤖 <span id="txt-ai-title">AI Recommendation</span></h2>
+            <span id="badge-ai-severity" class="badge badge-action">IRRIGATE</span>
+          </div>
+
+          <div id="ai-recommendation-box" class="recommendation-box rec-action">
+            <div id="val-ai-recommendation" class="rec-headline">Irrigate Now</div>
+            <p id="val-ai-explanation" class="rec-explanation"></p>
+          </div>
+
+          <!-- 5. Expandable explanation: How did AI make this decision? -->
+          <details class="details-box ai-details">
+            <summary id="txt-ai-expand-title">How did AI make this decision?</summary>
+            <ul id="val-rule-trace" class="rule-trace-list"></ul>
+            <p class="info-note" id="txt-ai-disclaimer">
+              Transparent demonstration rules combining moisture, weather, crop, growth stage, and soil type (not a trained ML model).
+            </p>
+          </details>
+        </section>
+
+        <!-- 6. Simple Visual Water Flow: Well -> Lake -> Crop -->
+        <section class="card water-card">
+          <div class="card-header-row">
+            <h2>💧 <span id="txt-water-title">Water Flow: Well → Lake → Crop</span></h2>
+            <span class="badge badge-sim" id="txt-sim-tank-note">
+              Simulated levels (no water-level sensors installed)
+            </span>
+          </div>
+
+          <div class="water-diagram">
+            <div class="tank-box">
+              <div class="tank-title" id="txt-well-label">Well (Simulated)</div>
+              <div class="tank-visual">
+                <div id="fill-well" class="tank-water" style="height: 85%"></div>
+                <span id="val-well-pct" class="tank-pct">85%</span>
+              </div>
+              <span id="badge-well-status" class="badge badge-live">Sufficient</span>
+            </div>
+
+            <div class="pipe-connector">
+              <div class="pipe-tag" id="txt-sim-transfer-note">Simulated Well → Lake Refill (Pump OFF)</div>
+              <div id="pipe-well-lake" class="animated-pipe">
+                <div class="water-stream"></div>
+              </div>
+              <div id="countdown-refill" class="countdown-pill hidden">⏱ 6s left</div>
+            </div>
+
+            <div class="tank-box">
+              <div class="tank-title" id="txt-lake-label">Lake (Simulated)</div>
+              <div class="tank-visual">
+                <div id="fill-lake" class="tank-water lake-water" style="height: 80%"></div>
+                <span id="val-lake-pct" class="tank-pct">80%</span>
+              </div>
+              <span id="badge-lake-status" class="badge badge-live">Sufficient</span>
+            </div>
+
+            <div class="pipe-connector">
+              <div class="pipe-tag pipe-tag-hw" id="txt-pump-pipe-note">Lake → Crop Irrigation</div>
+              <div id="pipe-lake-crop" class="animated-pipe">
+                <div class="water-stream"></div>
+              </div>
+              <div id="countdown-irrigate" class="countdown-pill hidden">⏱ 10s left</div>
+            </div>
+
+            <div class="plot-box" id="plot-visual">
+              <div class="plot-icon" id="val-plot-crop-icon">🌿</div>
+              <div class="tank-title" id="txt-plot-label">Crop Plot</div>
+              <div id="val-plot-status" class="plot-status">Standby</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- 7. Motor Status and Irrigation Timer -->
+        <section class="card motor-card">
+          <div class="card-header-row">
+            <h2>⚙️ <span id="txt-motor-card-title">Motor Status &amp; Irrigation Timer</span></h2>
+            <span id="lbl-motor-type" class="badge badge-neutral">Simulated Motor</span>
+          </div>
+
+          <div class="motor-status-row">
+            <div class="motor-readouts">
+              <span id="badge-motor-status" class="motor-pill motor-off">MOTOR OFF</span>
+              <span class="timer-readout">
+                ⏱ <span id="txt-timer-label">Timer</span>:
+                <strong id="val-motor-timer">10s set</strong>
+              </span>
+            </div>
+
+            <div class="water-action-buttons">
+              <button id="btn-approve-pump" class="btn btn-primary hidden" type="button">
+                ✅ <span id="txt-approve-btn">Approve &amp; Start Irrigation</span>
+              </button>
+              <button id="btn-stop-pump" class="btn btn-danger hidden" type="button">
+                ⏹ <span id="txt-stop-btn">Stop Pump</span>
+              </button>
+              <button id="btn-rerun-cycle" class="btn btn-outline hidden" type="button">
+                🔄 <span id="txt-rerun-btn">Run Check Again</span>
+              </button>
+            </div>
+          </div>
+
+          <p id="val-water-status-msg" class="water-status-msg">
+            Motor is OFF — no irrigation needed right now.
+          </p>
+        </section>
+
+        <!-- Simulation Mode Only: Collapsible Student Demo Controls -->
+        <details id="demo-controls-panel" class="card demo-card">
+          <summary class="demo-summary">
+            <span>🎓 <span id="txt-demo-title">Demo Controls (Student Simulation Panel)</span></span>
+            <span class="badge badge-sim">SIMULATED</span>
+          </summary>
+
+          <div class="demo-body">
+            <div class="demo-banner" id="txt-demo-warning">
+              Simulated inputs for classroom &amp; exhibition demonstration only.
+            </div>
+
+            <div class="demo-layout">
+              <div>
+                <h3 id="txt-scenarios-title">6 Demonstration Scenarios</h3>
+                <div id="scenarios-grid" class="scenarios-grid"></div>
+              </div>
+
+              <div class="demo-manual-panel">
+                <h3 id="txt-manual-title">Manual Simulation Sliders</h3>
+
+                <div class="slider-group">
+                  <div class="slider-label-row">
+                    <label id="txt-slider-soil" for="slider-moisture">Simulated Soil Moisture (%)</label>
+                    <strong id="lbl-slider-moisture">22%</strong>
+                  </div>
+                  <input id="slider-moisture" type="range" min="0" max="100" value="22" />
+                </div>
+
+                <div class="form-group">
+                  <label id="txt-preset-weather" for="select-weather-preset">Simulated Weather</label>
+                  <div class="input-row">
+                    <select id="select-weather-preset">
+                      <option value="live">Use Live Open-Meteo Weather</option>
+                      <option value="clear">Sunny / No Rain (0 mm, 5%)</option>
+                      <option value="light_rain">Cloudy / Light Chance (1 mm, 35%)</option>
+                      <option value="heavy_rain">Heavy Rain Expected (18 mm, 85%)</option>
+                    </select>
+                    <button id="btn-live-weather" class="btn btn-outline-blue" type="button">
+                      <span id="txt-live-weather-btn">Use Live Weather</span>
+                    </button>
+                  </div>
+                </div>
+
+                <div class="slider-group">
+                  <div class="slider-label-row">
+                    <label id="txt-slider-lake" for="slider-lake">Simulated Lake Water Level (%)</label>
+                    <strong id="lbl-slider-lake">80%</strong>
+                  </div>
+                  <input id="slider-lake" type="range" min="0" max="100" value="80" />
+                </div>
+
+                <div class="slider-group">
+                  <div class="slider-label-row">
+                    <label id="txt-slider-well" for="slider-well">Simulated Well Water Level (%)</label>
+                    <strong id="lbl-slider-well">85%</strong>
+                  </div>
+                  <input id="slider-well" type="range" min="0" max="100" value="85" />
+                </div>
+              </div>
+            </div>
+          </div>
+        </details>
+      </main>
+    </div>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>
