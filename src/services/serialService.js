@@ -1,12 +1,21 @@
 /**
- * Web Serial API Manager for Arduino UNO R3.
+ * Web Serial API Manager for Arduino UNO R3 (ShetiMitra_Controller.ino).
  *
  * TELEMETRY & SAFETY PRINCIPLES:
  * - Reads real soil moisture & relay telemetry over USB Serial at 9600 baud.
- * - Parses SENSOR, EVENT, ALERT, SAFETY, and STATUS/startup messages cleanly.
- * - Software-level restriction BLOCKS all PUMP:ON / PUMP:OFF commands.
- * - Ensures single-open lock protection and complete reader/port cleanup.
+ * - Parses SENSOR, EVENT, ALERT, SAFETY, ACK, and STATUS/startup messages cleanly.
+ * - Strict command whitelist: only PUMP:ON, PUMP:OFF, PING, BUZZ:ALERT, BUZZ:OK.
+ * - Sends PUMP:OFF on connect and disconnect; keeps PING heartbeat active (~1.5s).
+ * - Ensures single-open lock protection and complete reader/writer/port cleanup.
  */
+
+export const ALLOWED_SERIAL_COMMANDS = new Set([
+  'PUMP:ON',
+  'PUMP:OFF',
+  'PING',
+  'BUZZ:ALERT',
+  'BUZZ:OK'
+]);
 
 /**
  * Pure line parser for Arduino serial telemetry.
@@ -14,10 +23,10 @@
  *
  * Supported formats:
  *   SENSOR:RAW=406,PCT=88,VALID=1,PUMP=OFF,STATE=MOISTURE_OK
- *   EVENT:PUMP_STARTED
- *   EVENT:PUMP_STOPPED
- *   ALERT:PUMP_TIMEOUT_LOCKOUT_RESET_ARDUINO_TO_CLEAR
+ *   EVENT:PUMP_STARTED / EVENT:PUMP_STOPPED
+ *   ALERT:COMM_LOST_PUMP_OFF / ALERT:PUMP_TIMEOUT_10S_PUMP_OFF
  *   SAFETY:...
+ *   ACK:PUMP_ON / ACK:PUMP_OFF / ACK:PONG
  *   STATUS:... / startup text
  */
 export function parseSerialLine(rawLine, now = Date.now()) {
@@ -102,7 +111,18 @@ export function parseSerialLine(rawLine, now = Date.now()) {
     };
   }
 
-  if (line.startsWith('STATUS:') || line.startsWith('ACK:')) {
+  if (line.startsWith('ACK:')) {
+    const code = line.slice('ACK:'.length).trim();
+    return {
+      kind: 'ack',
+      code: code || line,
+      message: line,
+      rawLine: line,
+      receivedAt: now
+    };
+  }
+
+  if (line.startsWith('STATUS:')) {
     return {
       kind: 'status',
       message: line,
@@ -146,20 +166,20 @@ export function formatSerialError(err) {
 }
 
 export class ArduinoSerialService {
-  static PUMP_COMMANDS_DISABLED = true;
-
   constructor({
     onSensorData,
     onEvent,
     onAlert,
+    onAck,
     onStatusChange,
     onMessage,
     onError,
-    enableHeartbeat = false
+    enableHeartbeat = true
   } = {}) {
     this.onSensorData = onSensorData || (() => {});
     this.onEvent = onEvent || (() => {});
     this.onAlert = onAlert || (() => {});
+    this.onAck = onAck || (() => {});
     this.onStatusChange = onStatusChange || (() => {});
     this.onMessage = onMessage || (() => {});
     this.onError = onError || (() => {});
@@ -179,6 +199,10 @@ export class ArduinoSerialService {
 
   static isSupported(serialApi = typeof navigator !== 'undefined' ? navigator.serial : undefined) {
     return Boolean(serialApi && typeof serialApi.requestPort === 'function');
+  }
+
+  static isAllowedCommand(command) {
+    return ALLOWED_SERIAL_COMMANDS.has(String(command || '').trim().toUpperCase());
   }
 
   static describePort(port) {
@@ -243,6 +267,9 @@ export class ArduinoSerialService {
       this.onStatusChange(true, { portLabel: this.portLabel });
       this.onMessage(`Connected to ${this.portLabel} at 9600 baud.`);
 
+      // Safety: force pump OFF immediately on connection
+      await this.sendCommand('PUMP:OFF').catch(() => {});
+
       if (this.enableHeartbeat) {
         this.startHeartbeat();
       }
@@ -260,13 +287,22 @@ export class ArduinoSerialService {
   async disconnect() {
     if (!this.isConnected && !this.port) return;
 
+    // Best-effort safety stop before closing port
+    try {
+      if (this.isConnected && this.writer) {
+        await this.sendCommand('PUMP:OFF');
+      }
+    } catch {
+      // Ignore write error if already unplugged
+    }
+
     await this.cleanup();
     this.onMessage('Disconnected from Arduino.');
   }
 
   async handleUnexpectedDisconnect() {
     await this.cleanup();
-    this.onError('Arduino USB cable disconnected or port lost. Dashboard switched to Disconnected / Stale.');
+    this.onError('Arduino USB cable disconnected or port lost. Arduino watchdog ensures relay turns OFF.');
   }
 
   async cleanup({ silentStatus = false } = {}) {
@@ -335,18 +371,17 @@ export class ArduinoSerialService {
   }
 
   async sendCommand(command) {
-    const cleanCmd = String(command || '').trim();
-    const upperCmd = cleanCmd.toUpperCase();
+    const cleanCmd = String(command || '').trim().toUpperCase();
 
-    // Software-level safety lock: prevent transmitting any PUMP commands
-    if (ArduinoSerialService.PUMP_COMMANDS_DISABLED && upperCmd.startsWith('PUMP:')) {
-      this.onMessage(`Blocked outgoing command "${cleanCmd}" — Arduino owns physical relay control.`);
+    if (!ALLOWED_SERIAL_COMMANDS.has(cleanCmd)) {
+      this.onMessage(`Blocked non-whitelisted serial command: "${command}"`);
       return false;
     }
 
     if (!this.isConnected || !this.writer) {
       return false;
     }
+
     const encoder = new TextEncoder();
     const payload = encoder.encode(`${cleanCmd}\n`);
     await this.writer.write(payload);
@@ -364,7 +399,6 @@ export class ArduinoSerialService {
         if (value) {
           const text = typeof value === 'string' ? value : decoder.decode(value, { stream: true });
           buffer += text;
-          // Handle overly long corrupted buffer without newline
           if (buffer.length > 4096) {
             buffer = buffer.slice(-1024);
           }
@@ -404,6 +438,12 @@ export class ArduinoSerialService {
     if (parsed.kind === 'alert' || parsed.kind === 'safety') {
       this.onAlert(parsed);
       this.onError(`Arduino Alert: ${parsed.code}`);
+      return parsed;
+    }
+
+    if (parsed.kind === 'ack') {
+      this.onAck(parsed);
+      this.onMessage(`Arduino Ack: ${parsed.code}`);
       return parsed;
     }
 

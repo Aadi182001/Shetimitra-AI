@@ -894,6 +894,12 @@ input[type='number'] {
   border: 2px solid #14532d;
 }
 
+.motor-starting {
+  background: var(--amber-bg);
+  color: var(--amber-text);
+  border: 2px solid var(--amber-border);
+}
+
 .timer-readout {
   font-size: 1.05rem;
 }

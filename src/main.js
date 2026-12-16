@@ -9,7 +9,8 @@ import {
   WaterFlowManager,
   FLOW_STATES,
   LAKE_MIN_PCT,
-  WELL_MIN_PCT
+  WELL_MIN_PCT,
+  FIXED_IRRIGATION_SEC
 } from './engine/waterFlowManager.js';
 import { DEMO_SCENARIOS } from './demo/scenarios.js';
 
@@ -25,7 +26,7 @@ const state = {
   stageId: settings.stageId || 'flowering',
   locationQuery: settings.locationQuery || 'Pune',
   operatingMode: settings.operatingMode || 'suggestion', // Default: 'suggestion' | 'auto'
-  irrigationDurationSec: settings.irrigationDurationSec || 10,
+  irrigationDurationSec: FIXED_IRRIGATION_SEC,
   lakeRefillDurationSec: settings.lakeRefillDurationSec || 6,
 
   // Primary Application Mode: 'sim' (Simulation Mode - default) | 'hw' (Hardware Mode)
@@ -85,6 +86,9 @@ const serialService = new ArduinoSerialService({
     state.hwSensor = data;
     state.hwError = '';
     if (state.sensorSourceMode === 'hw') {
+      if (data.valid) {
+        waterFlow.clearReconnectSafetyLock();
+      }
       runEvaluationAndRender();
     }
   },
@@ -106,6 +110,13 @@ const serialService = new ArduinoSerialService({
   },
   onAlert: (alertObj) => {
     state.hwAlert = alertObj;
+    if (
+      alertObj.code.includes('TIMEOUT') ||
+      alertObj.code.includes('COMM_LOST') ||
+      alertObj.code.includes('MAX_RUNTIME')
+    ) {
+      waterFlow.handleHardwareWatchdogStop(alertObj.code).catch(() => {});
+    }
     if (state.sensorSourceMode === 'hw') {
       renderAll();
     }
@@ -117,7 +128,7 @@ const serialService = new ArduinoSerialService({
       state.hwError = '';
       state.hwAlert = null;
       state.hwLastEvent = null;
-      // Hardware safety: never auto-start simulation on connect/reconnect
+      // Keep pump OFF until fresh valid sensor data arrives
       waterFlow.engageReconnectSafetyLock();
     } else {
       state.pumpCommandedOn = false;
@@ -129,7 +140,7 @@ const serialService = new ArduinoSerialService({
         arduinoState: null,
         receivedAt: 0
       };
-      waterFlow.stopManually().catch(() => {});
+      waterFlow.resetForScenario().catch(() => {});
     }
     if (state.sensorSourceMode === 'hw') {
       runEvaluationAndRender();
@@ -153,9 +164,43 @@ const waterFlow = new WaterFlowManager({
   },
   onPumpControl: async (turnOn, reason) => {
     state.pumpCommandedOn = turnOn;
-    // CRITICAL SAFETY: Motor runs in simulation ONLY in this milestone.
-    // Do NOT transmit PUMP:ON or PUMP:OFF commands to Arduino.
-    logEvent(`Simulated Motor ${turnOn ? 'ON' : 'OFF'} (${reason})`, 'info');
+
+    if (state.sensorSourceMode === 'hw') {
+      if (!state.arduinoConnected) {
+        logEvent(`Hardware pump command skipped (Arduino disconnected): ${reason}`, 'warning');
+        renderWaterAndMotor();
+        return;
+      }
+
+      if (turnOn) {
+        const sensor = getActiveMoistureInput();
+        const decision = state.currentDecision;
+        const snap = waterFlow.getSnapshot();
+        // Enforce all safety preconditions before sending PUMP:ON
+        if (
+          !sensor.isFresh ||
+          !sensor.sensorValid ||
+          !decision?.irrigationRequired ||
+          state.simLakePct < LAKE_MIN_PCT ||
+          snap.flowState === FLOW_STATES.EMERGENCY_STOPPED
+        ) {
+          logEvent('Safety interlock blocked PUMP:ON — preconditions not met.', 'danger');
+          await waterFlow.stopManually({ userInitiated: false });
+          return;
+        }
+      }
+
+      try {
+        await serialService.sendCommand(turnOn ? 'PUMP:ON' : 'PUMP:OFF');
+        logEvent(`Sent ${turnOn ? 'PUMP:ON' : 'PUMP:OFF'} to Arduino (${reason})`, 'info');
+      } catch (err) {
+        logEvent(`Serial command failed: ${err.message}`, 'danger');
+      }
+    } else {
+      // Simulation Mode NEVER transmits physical serial commands
+      logEvent(`Simulated Motor ${turnOn ? 'ON' : 'OFF'} (${reason})`, 'info');
+    }
+
     renderWaterAndMotor();
   },
   onLog: (msg, level) => logEvent(msg, level)
@@ -274,26 +319,22 @@ async function runEvaluationAndRender({ resetCycle = false } = {}) {
 
   state.currentDecision = decision;
 
-  // In Simulation Mode, run WaterFlowManager state machine.
-  // In Hardware Mode, Arduino firmware owns physical relay control (read-only telemetry).
-  if (state.sensorSourceMode === 'sim') {
-    await waterFlow.evaluateFlow({
-      decision,
-      lakePct: state.simLakePct,
-      wellPct: state.simWellPct,
-      operatingMode: state.operatingMode,
-      irrigationDurationSec: state.irrigationDurationSec,
-      lakeRefillDurationSec: state.lakeRefillDurationSec,
-      onLakeRefilled: () => {
-        state.simWellPct = Math.max(0, state.simWellPct - 40);
-        state.simLakePct = Math.min(100, Math.max(70, state.simLakePct + 60));
-        el('slider-lake').value = String(state.simLakePct);
-        el('slider-well').value = String(state.simWellPct);
-        renderWaterAndMotor();
-        renderDemoSection();
-      }
-    });
-  }
+  // Single authoritative WaterFlowManager lifecycle for BOTH Simulation & Hardware modes
+  await waterFlow.evaluateFlow({
+    decision,
+    lakePct: state.simLakePct,
+    wellPct: state.simWellPct,
+    operatingMode: state.operatingMode,
+    lakeRefillDurationSec: state.lakeRefillDurationSec,
+    onLakeRefilled: () => {
+      state.simWellPct = Math.max(0, state.simWellPct - 40);
+      state.simLakePct = Math.min(100, Math.max(70, state.simLakePct + 60));
+      el('slider-lake').value = String(state.simLakePct);
+      el('slider-well').value = String(state.simWellPct);
+      renderWaterAndMotor();
+      renderDemoSection();
+    }
+  });
 
   renderAll();
 }
@@ -706,54 +747,10 @@ function renderWaterAndMotor() {
   approveBtn.classList.add('hidden');
   stopBtn.classList.add('hidden');
   rerunBtn.classList.add('hidden');
-
-  if (isHw) {
-    // Hardware Mode: display actual Arduino pump status (read-only telemetry)
-    const hwPumpOn = sensor.isFresh && sensor.hwPumpOn === true;
-    el('pipe-well-lake').classList.remove('flowing');
-    el('pipe-lake-crop').classList.toggle('flowing', hwPumpOn);
-    el('plot-visual').classList.toggle('irrigating', hwPumpOn);
-    el('countdown-refill').classList.add('hidden');
-    el('countdown-irrigate').classList.add('hidden');
-
-    motorTypeBadge.textContent = t('physicalPumpLabel');
-    motorTypeBadge.className = 'badge badge-live';
-
-    motorBadge.textContent = hwPumpOn ? t('pumpOn') : t('pumpOff');
-    motorBadge.className = `motor-pill ${hwPumpOn ? 'motor-on' : 'motor-off'}`;
-
-    timerWrap.classList.add('hidden');
-    eventWrap.classList.remove('hidden');
-    el('val-hw-event').textContent = state.hwLastEvent
-      ? `${state.hwLastEvent.type} (${state.hwLastEvent.timeStr})`
-      : t('hwNoEventYet');
-
-    if (!sensor.connected || !sensor.isFresh) {
-      msgEl.textContent = t('hwPumpDisconnectedMsg');
-      el('val-plot-status').textContent = t('plotStandby');
-    } else if (state.hwAlert) {
-      msgEl.textContent = `⚠️ ALERT: ${state.hwAlert.code}`;
-      el('val-plot-status').textContent = t('plotLocked');
-    } else if (hwPumpOn) {
-      msgEl.textContent = t('hwPumpOnMsg');
-      el('val-plot-status').textContent = t('plotIrrigating');
-    } else {
-      msgEl.textContent = t('hwPumpOffMsg');
-      el('val-plot-status').textContent = t('plotStandby');
-    }
-    return;
-  }
-
-  // Simulation Mode: WaterFlowManager animations & timer controls
   timerWrap.classList.remove('hidden');
-  eventWrap.classList.add('hidden');
 
   const isRefilling = snap.flowState === FLOW_STATES.REFILLING_LAKE;
   const isIrrigating = snap.flowState === FLOW_STATES.IRRIGATING;
-
-  el('pipe-well-lake').classList.toggle('flowing', isRefilling);
-  el('pipe-lake-crop').classList.toggle('flowing', isIrrigating);
-  el('plot-visual').classList.toggle('irrigating', isIrrigating);
 
   const refillTimerEl = el('countdown-refill');
   refillTimerEl.classList.toggle('hidden', !isRefilling);
@@ -767,20 +764,94 @@ function renderWaterAndMotor() {
     irrTimerEl.textContent = `⏱ ${snap.remainingSec}${t('secondsLeft')}`;
   }
 
-  motorTypeBadge.textContent = t('simMotorLabel');
-  motorTypeBadge.className = 'badge badge-sim';
-
-  motorBadge.textContent = isIrrigating ? t('pumpOn') : t('pumpOff');
-  motorBadge.className = `motor-pill ${isIrrigating ? 'motor-on' : 'motor-off'}`;
-
   const timerVal = el('val-motor-timer');
   if (isIrrigating) {
     timerVal.textContent = `${snap.remainingSec}${t('secondsLeft')}`;
   } else if (isRefilling) {
     timerVal.textContent = `${snap.remainingSec}${t('secondsLeft')} (${t('plotRefilling')})`;
   } else {
-    timerVal.textContent = `${state.irrigationDurationSec}${t('secondsConfigured')}`;
+    timerVal.textContent = `${FIXED_IRRIGATION_SEC}${t('secondsConfigured')}`;
   }
+
+  if (isHw) {
+    eventWrap.classList.remove('hidden');
+    el('val-hw-event').textContent = state.hwLastEvent
+      ? `${state.hwLastEvent.type} (${state.hwLastEvent.timeStr})`
+      : t('hwNoEventYet');
+
+    motorTypeBadge.textContent = t('physicalPumpLabel');
+    motorTypeBadge.className = 'badge badge-live';
+
+    const confirmedOn = sensor.isFresh && sensor.hwPumpOn === true;
+    const awaitingConfirm = isIrrigating && !confirmedOn;
+
+    el('pipe-well-lake').classList.toggle('flowing', isRefilling);
+    el('pipe-lake-crop').classList.toggle('flowing', confirmedOn);
+    el('plot-visual').classList.toggle('irrigating', confirmedOn);
+
+    if (confirmedOn) {
+      motorBadge.textContent = t('pumpOn');
+      motorBadge.className = 'motor-pill motor-on';
+    } else if (awaitingConfirm) {
+      motorBadge.textContent = t('pumpStartingStatus');
+      motorBadge.className = 'motor-pill motor-starting';
+    } else {
+      motorBadge.textContent = t('pumpOff');
+      motorBadge.className = 'motor-pill motor-off';
+    }
+
+    if (snap.flowState === FLOW_STATES.EMERGENCY_STOPPED) {
+      msgEl.textContent = t('emergencyActiveBanner');
+      el('val-plot-status').textContent = t('plotLocked');
+    } else if (!sensor.connected || !sensor.isFresh) {
+      msgEl.textContent = t('hwPumpDisconnectedMsg');
+      el('val-plot-status').textContent = t('plotStandby');
+    } else if (isRefilling) {
+      msgEl.textContent = `${t('refillingMsg')} (${snap.remainingSec}${t('secondsLeft')})`;
+      el('val-plot-status').textContent = t('plotRefilling');
+    } else if (snap.flowState === FLOW_STATES.WAITING_APPROVAL) {
+      msgEl.textContent = t('hwWaitingApprovalMsg');
+      approveBtn.classList.remove('hidden');
+      el('val-plot-status').textContent = t('plotWaitingApproval');
+    } else if (isIrrigating) {
+      msgEl.textContent = `${t('hwAutoRunningMsg')} (${snap.remainingSec}${t('secondsLeft')})`;
+      stopBtn.classList.remove('hidden');
+      el('val-plot-status').textContent = t('plotIrrigating');
+    } else if (snap.flowState === FLOW_STATES.INSUFFICIENT_WATER) {
+      msgEl.textContent = t('insufficientWaterMsg');
+      el('val-plot-status').textContent = t('plotShortage');
+    } else if (snap.flowState === FLOW_STATES.STOPPED_BY_FARMER) {
+      msgEl.textContent = t('stoppedByFarmerMsg');
+      if (d?.irrigationRequired) {
+        rerunBtn.classList.remove('hidden');
+      }
+      el('val-plot-status').textContent = t('plotStandby');
+    } else if (snap.flowState === FLOW_STATES.COMPLETED) {
+      msgEl.textContent = state.hwAlert
+        ? `⚠️ ALERT: ${state.hwAlert.code} — ${t('completedMsg')}`
+        : t('completedMsg');
+      if (d?.irrigationRequired) {
+        rerunBtn.classList.remove('hidden');
+      }
+      el('val-plot-status').textContent = t('plotCompleted');
+    } else {
+      msgEl.textContent = confirmedOn ? t('hwPumpOnMsg') : t('hwPumpOffMsg');
+      el('val-plot-status').textContent = confirmedOn ? t('plotIrrigating') : t('plotStandby');
+    }
+    return;
+  }
+
+  // Simulation Mode
+  eventWrap.classList.add('hidden');
+  el('pipe-well-lake').classList.toggle('flowing', isRefilling);
+  el('pipe-lake-crop').classList.toggle('flowing', isIrrigating);
+  el('plot-visual').classList.toggle('irrigating', isIrrigating);
+
+  motorTypeBadge.textContent = t('simMotorLabel');
+  motorTypeBadge.className = 'badge badge-sim';
+
+  motorBadge.textContent = isIrrigating ? t('pumpOn') : t('pumpOff');
+  motorBadge.className = `motor-pill ${isIrrigating ? 'motor-on' : 'motor-off'}`;
 
   if (snap.flowState === FLOW_STATES.EMERGENCY_STOPPED) {
     msgEl.textContent = t('emergencyActiveBanner');
@@ -799,6 +870,12 @@ function renderWaterAndMotor() {
   } else if (snap.flowState === FLOW_STATES.INSUFFICIENT_WATER) {
     msgEl.textContent = t('insufficientWaterMsg');
     el('val-plot-status').textContent = t('plotShortage');
+  } else if (snap.flowState === FLOW_STATES.STOPPED_BY_FARMER) {
+    msgEl.textContent = t('stoppedByFarmerMsg');
+    if (d?.irrigationRequired) {
+      rerunBtn.classList.remove('hidden');
+    }
+    el('val-plot-status').textContent = t('plotStandby');
   } else if (snap.flowState === FLOW_STATES.COMPLETED) {
     msgEl.textContent = t('completedMsg');
     if (d?.irrigationRequired) {
@@ -886,7 +963,7 @@ async function switchToSimulationMode() {
   if (state.sensorSourceMode === 'sim') return;
   state.sensorSourceMode = 'sim';
   stopHwStalenessWatcher();
-  await waterFlow.stopManually();
+  await waterFlow.stopManually({ userInitiated: false });
   // Ensure emergency hardware lock doesn't freeze Simulation Mode demos
   if (waterFlow.getSnapshot().flowState === FLOW_STATES.EMERGENCY_STOPPED) {
     await waterFlow.clearEmergencyStop();
@@ -899,12 +976,45 @@ async function switchToHardwareMode() {
   state.sensorSourceMode = 'hw';
   state.activeScenarioId = null;
   state.weatherError = '';
-  await waterFlow.stopManually();
+  await waterFlow.stopManually({ userInitiated: false });
   if (state.arduinoConnected) {
     waterFlow.engageReconnectSafetyLock();
   }
   startHwStalenessWatcher();
   await runEvaluationAndRender({ resetCycle: true });
+}
+
+async function handleApprovePump() {
+  const snap = waterFlow.getSnapshot();
+  if (snap.flowState === FLOW_STATES.EMERGENCY_STOPPED) return;
+
+  const sensor = getActiveMoistureInput();
+  if (state.sensorSourceMode === 'hw') {
+    if (!state.arduinoConnected || !sensor.isFresh || !sensor.sensorValid) {
+      logEvent('Approval blocked: Arduino disconnected or sensor data stale/invalid.', 'warning');
+      await runEvaluationAndRender();
+      return;
+    }
+  }
+
+  // Revalidate decision & water availability right before starting physical/simulated pump
+  const decision = evaluateFarmDecision({
+    moisturePct: sensor.moisturePct,
+    sensorValid: sensor.sensorValid,
+    weather: getActiveWeather(),
+    cropId: state.cropId,
+    stageId: state.stageId,
+    soilId: state.soilId
+  });
+  state.currentDecision = decision;
+
+  if (!decision.irrigationRequired || state.simLakePct < LAKE_MIN_PCT) {
+    logEvent('Approval blocked: conditions no longer require or permit irrigation.', 'warning');
+    await runEvaluationAndRender();
+    return;
+  }
+
+  await waterFlow.approveAndStartIrrigation();
 }
 
 function bindEvents() {
@@ -992,9 +1102,10 @@ function bindEvents() {
     runEvaluationAndRender({ resetCycle: true });
   });
 
-  // Advanced Settings (Timers)
-  el('input-irrigation-sec').addEventListener('change', (e) => {
-    state.irrigationDurationSec = Math.max(3, Math.min(60, Number(e.target.value) || 10));
+  // Advanced Settings (Fixed 10s irrigation timer; configurable simulated refill timer)
+  el('input-irrigation-sec').addEventListener('change', () => {
+    state.irrigationDurationSec = FIXED_IRRIGATION_SEC;
+    el('input-irrigation-sec').value = String(FIXED_IRRIGATION_SEC);
     persistSettings();
     renderWaterAndMotor();
   });
@@ -1005,12 +1116,10 @@ function bindEvents() {
   });
 
   // Motor Action Buttons
-  el('btn-approve-pump').addEventListener('click', () => {
-    waterFlow.approveAndStartIrrigation(state.irrigationDurationSec);
-  });
+  el('btn-approve-pump').addEventListener('click', handleApprovePump);
 
   el('btn-stop-pump').addEventListener('click', () => {
-    waterFlow.stopManually();
+    waterFlow.stopManually({ userInitiated: true });
   });
 
   el('btn-rerun-cycle').addEventListener('click', () => {

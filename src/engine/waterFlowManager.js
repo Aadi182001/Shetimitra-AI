@@ -1,21 +1,23 @@
 /**
  * ShetiMitra AI - 4-Step Water Management State Machine
  *
- * Implements the strict sequence:
+ * Single authoritative irrigation lifecycle shared by both Suggestion Mode
+ * and Automatic AI Mode across Simulation Mode and Hardware Mode:
  *   Step 1: AI Decision Engine determines if irrigation is required.
  *   Step 2: Check Farm Lake water level (simulated).
  *   Step 3: If Lake is low, check Well water level (simulated):
- *             - If Well sufficient -> Simulated Well-to-Lake transfer countdown (PHYSICAL PUMP OFF!)
+ *             - If Well sufficient -> Simulated Well-to-Lake transfer countdown (PUMP OFF!)
  *             - If Well insufficient -> Stop and display alert.
  *   Step 4: Once Lake has sufficient water:
- *             - Automatic AI Mode -> Start pump with configurable timer (unless safety-locked)
- *             - Suggestion Mode -> Wait for farmer approval button
- *             - Auto-stop pump when timer reaches 0 (and enforce hard max safety runtime).
+ *             - Automatic AI Mode -> Start 10s irrigation automatically (unless locked)
+ *             - Suggestion Mode -> Wait for farmer approval button, then run 10s
+ *             - Auto-stop pump when 10s timer reaches 0.
  */
 
 export const LAKE_MIN_PCT = 30;
 export const WELL_MIN_PCT = 30;
-export const MAX_SAFE_PUMP_SEC = 60;
+export const FIXED_IRRIGATION_SEC = 10;
+export const MAX_SAFE_PUMP_SEC = 10;
 
 export const FLOW_STATES = {
   IDLE: 'IDLE',
@@ -23,6 +25,7 @@ export const FLOW_STATES = {
   WAITING_APPROVAL: 'WAITING_APPROVAL',
   IRRIGATING: 'IRRIGATING',
   COMPLETED: 'COMPLETED',
+  STOPPED_BY_FARMER: 'STOPPED_BY_FARMER',
   INSUFFICIENT_WATER: 'INSUFFICIENT_WATER',
   EMERGENCY_STOPPED: 'EMERGENCY_STOPPED'
 };
@@ -38,7 +41,7 @@ export class WaterFlowManager {
     this.totalSec = 0;
     this.timerId = null;
 
-    // Prevents automatic restart right after USB reconnection or completed cycle
+    // Prevents automatic restart after completed cycle, manual stop, or reconnect
     this.cycleCompletedLock = false;
     this.reconnectSafetyLock = false;
   }
@@ -62,7 +65,7 @@ export class WaterFlowManager {
   }
 
   /**
-   * Called on USB connect/reconnect to guarantee pump never auto-starts.
+   * Called on USB connect/reconnect to guarantee pump stays OFF until fresh valid data arrives.
    */
   engageReconnectSafetyLock() {
     this.clearTimers();
@@ -70,12 +73,14 @@ export class WaterFlowManager {
     if (this.flowState === FLOW_STATES.IRRIGATING || this.flowState === FLOW_STATES.REFILLING_LAKE) {
       this.flowState = FLOW_STATES.IDLE;
       this.remainingSec = 0;
+      this.totalSec = 0;
     }
     this.onPumpControl(false, 'Reconnect safety: pump kept OFF');
     this.onStateChange(this.getSnapshot());
   }
 
   clearReconnectSafetyLock() {
+    if (!this.reconnectSafetyLock) return;
     this.reconnectSafetyLock = false;
     this.onStateChange(this.getSnapshot());
   }
@@ -110,23 +115,38 @@ export class WaterFlowManager {
   /**
    * Stops an active irrigation or transfer manually without latching emergency lock.
    */
-  async stopManually() {
+  async stopManually({ userInitiated = true } = {}) {
     const wasActive =
       this.flowState === FLOW_STATES.IRRIGATING || this.flowState === FLOW_STATES.REFILLING_LAKE;
     this.clearTimers();
     this.remainingSec = 0;
     this.totalSec = 0;
-    this.flowState = FLOW_STATES.IDLE;
+    this.flowState = userInitiated && wasActive ? FLOW_STATES.STOPPED_BY_FARMER : FLOW_STATES.IDLE;
     this.cycleCompletedLock = true;
-    await this.onPumpControl(false, 'Stopped manually by user');
-    if (wasActive) {
-      this.onLog('Pump stopped manually.', 'info');
+    await this.onPumpControl(false, userInitiated ? 'Stopped by farmer' : 'Stopped on mode/connection change');
+    if (wasActive && userInitiated) {
+      this.onLog('IRRIGATION STOPPED BY FARMER.', 'info');
     }
     this.onStateChange(this.getSnapshot());
   }
 
   /**
-   * Resets non-emergency flow state before applying a fresh demo scenario.
+   * Called when Arduino hardware watchdog or 10s safety timeout stops the relay early.
+   */
+  async handleHardwareWatchdogStop(reason) {
+    if (this.flowState !== FLOW_STATES.IRRIGATING) return;
+    this.clearTimers();
+    this.remainingSec = 0;
+    this.totalSec = 0;
+    this.flowState = FLOW_STATES.COMPLETED;
+    this.cycleCompletedLock = true;
+    await this.onPumpControl(false, reason);
+    this.onLog(`Hardware safety stop synced (${reason}).`, 'warning');
+    this.onStateChange(this.getSnapshot());
+  }
+
+  /**
+   * Resets non-emergency flow state before applying a fresh input/scenario.
    */
   async resetForScenario() {
     if (this.flowState === FLOW_STATES.EMERGENCY_STOPPED) return;
@@ -147,7 +167,6 @@ export class WaterFlowManager {
     lakePct,
     wellPct,
     operatingMode,
-    irrigationDurationSec,
     lakeRefillDurationSec,
     onLakeRefilled
   }) {
@@ -159,7 +178,7 @@ export class WaterFlowManager {
 
     // Step 1: Does AI Decision Engine say irrigation is required?
     if (!decision.irrigationRequired) {
-      // If moisture recovered or rain arrived, clear completion lock for future cycles
+      // Moisture recovered, rain expected, or sensor invalid -> clear cycle lock for future
       this.cycleCompletedLock = false;
 
       if (this.flowState === FLOW_STATES.IRRIGATING) {
@@ -175,7 +194,7 @@ export class WaterFlowManager {
       return;
     }
 
-    // If a timer/animation is already running, let it finish unless water dropped critically
+    // If a refill or irrigation timer is already running, do NOT restart it on new readings
     if (this.flowState === FLOW_STATES.REFILLING_LAKE) {
       this.onStateChange(this.getSnapshot());
       return;
@@ -183,9 +202,9 @@ export class WaterFlowManager {
 
     if (this.flowState === FLOW_STATES.IRRIGATING) {
       if (lakePct < 5) {
-        // Safety cutoff if lake runs completely empty mid-irrigation
         this.clearTimers();
         this.remainingSec = 0;
+        this.totalSec = 0;
         this.flowState = FLOW_STATES.INSUFFICIENT_WATER;
         await this.onPumpControl(false, 'Lake empty during irrigation');
         this.onLog('Lake emptied during irrigation — pump turned OFF safely.', 'warning');
@@ -194,7 +213,7 @@ export class WaterFlowManager {
       return;
     }
 
-    // If we just completed a cycle and inputs haven't been reset, stay safely IDLE/COMPLETED
+    // Prevent automatic re-trigger after a completed or farmer-stopped cycle
     if (this.cycleCompletedLock) {
       this.onStateChange(this.getSnapshot());
       return;
@@ -202,11 +221,7 @@ export class WaterFlowManager {
 
     // Step 2: Check Farm Lake Water Level
     if (lakePct >= LAKE_MIN_PCT) {
-      // Lake has sufficient water -> proceed to Step 4
-      await this.proceedToStep4({
-        operatingMode,
-        irrigationDurationSec
-      });
+      await this.proceedToStep4({ operatingMode });
       return;
     }
 
@@ -216,10 +231,7 @@ export class WaterFlowManager {
         lakeRefillDurationSec,
         onComplete: async () => {
           onLakeRefilled();
-          await this.proceedToStep4({
-            operatingMode,
-            irrigationDurationSec
-          });
+          await this.proceedToStep4({ operatingMode });
         }
       });
       return;
@@ -246,10 +258,10 @@ export class WaterFlowManager {
     this.totalSec = duration;
     this.remainingSec = duration;
 
-    // Explicitly guarantee physical pump is OFF during simulated well-to-lake transfer
-    this.onPumpControl(false, 'Simulated Well→Lake transfer (physical pump OFF)');
+    // Guarantee physical pump stays OFF during simulated well-to-lake transfer
+    this.onPumpControl(false, 'Simulated Well→Lake transfer (pump OFF)');
     this.onLog(
-      `Lake low (<${LAKE_MIN_PCT}%), Well sufficient. Starting ${duration}s SIMULATED Well→Lake transfer (Physical Pump OFF).`,
+      `Lake low (<${LAKE_MIN_PCT}%), Well sufficient. Starting ${duration}s SIMULATED Well→Lake transfer (Pump OFF).`,
       'info'
     );
     this.onStateChange(this.getSnapshot());
@@ -270,7 +282,7 @@ export class WaterFlowManager {
   /**
    * Step 4: Lake is sufficient -> Auto start OR wait for farmer approval.
    */
-  async proceedToStep4({ operatingMode, irrigationDurationSec }) {
+  async proceedToStep4({ operatingMode }) {
     if (this.flowState === FLOW_STATES.EMERGENCY_STOPPED) return;
 
     if (operatingMode === 'suggestion' || this.reconnectSafetyLock) {
@@ -279,7 +291,7 @@ export class WaterFlowManager {
       this.totalSec = 0;
       await this.onPumpControl(false, 'Waiting for farmer approval');
       if (this.reconnectSafetyLock) {
-        this.onLog('Arduino connected: manual approval required before starting pump (safety rule).', 'warning');
+        this.onLog('Arduino connected: waiting for fresh telemetry/approval before starting pump.', 'warning');
       } else {
         this.onLog('Suggestion Mode: Lake has sufficient water. Waiting for farmer approval.', 'info');
       }
@@ -287,31 +299,32 @@ export class WaterFlowManager {
       return;
     }
 
-    // Automatic AI Mode
-    await this.startIrrigation(irrigationDurationSec);
+    // Automatic AI Mode starts fixed 10-second irrigation
+    await this.startIrrigation();
   }
 
   /**
-   * Farmer approves irrigation (Suggestion Mode) or Automatic Mode triggers it.
+   * Farmer approves irrigation (Suggestion Mode) or manual re-trigger.
    */
-  async approveAndStartIrrigation(irrigationDurationSec) {
+  async approveAndStartIrrigation() {
     if (this.flowState === FLOW_STATES.EMERGENCY_STOPPED) return;
+    if (this.flowState === FLOW_STATES.IRRIGATING) return;
     this.reconnectSafetyLock = false;
     this.cycleCompletedLock = false;
-    await this.startIrrigation(irrigationDurationSec);
+    await this.startIrrigation();
   }
 
-  async startIrrigation(irrigationDurationSec) {
+  async startIrrigation() {
     this.clearTimers();
-    // Enforce hard safety cap (MAX_SAFE_PUMP_SEC = 60s)
-    const safeDuration = Math.max(3, Math.min(MAX_SAFE_PUMP_SEC, Number(irrigationDurationSec) || 10));
+    // Enforce fixed 10-second duration consistently in both operating modes
+    const fixedDuration = FIXED_IRRIGATION_SEC;
 
     this.flowState = FLOW_STATES.IRRIGATING;
-    this.totalSec = safeDuration;
-    this.remainingSec = safeDuration;
+    this.totalSec = fixedDuration;
+    this.remainingSec = fixedDuration;
 
-    await this.onPumpControl(true, `Irrigation started for ${safeDuration}s`);
-    this.onLog(`Irrigation Pump STARTED (Pin D8) for ${safeDuration}s.`, 'success');
+    await this.onPumpControl(true, `Irrigation started (${fixedDuration}s fixed cycle)`);
+    this.onLog(`Irrigation STARTED for ${fixedDuration}s.`, 'success');
     this.onStateChange(this.getSnapshot());
 
     this.timerId = setInterval(async () => {
@@ -321,8 +334,8 @@ export class WaterFlowManager {
         this.remainingSec = 0;
         this.flowState = FLOW_STATES.COMPLETED;
         this.cycleCompletedLock = true;
-        await this.onPumpControl(false, 'Irrigation timer completed');
-        this.onLog('Irrigation timer finished. Physical Pump turned OFF automatically.', 'success');
+        await this.onPumpControl(false, '10s irrigation timer completed');
+        this.onLog('IRRIGATION COMPLETED. Pump turned OFF automatically.', 'success');
         this.onStateChange(this.getSnapshot());
       } else {
         this.onStateChange(this.getSnapshot());

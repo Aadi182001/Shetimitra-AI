@@ -27,10 +27,10 @@ export const TRANSLATIONS = {
     liveDataDisconnected: 'DISCONNECTED',
     emergencyStop: 'EMERGENCY STOP',
     emergencyActiveBanner:
-      'SAFETY HALT ACTIVE: Motor simulation is locked OFF. Clear safety halt before running irrigation.',
+      'SAFETY HALT ACTIVE: PUMP:OFF sent and physical pump is locked OFF. Clear safety halt before running irrigation.',
     clearEmergencyStop: 'Reset Safety Halt',
     hwSafetyNote:
-      'Read-Only Telemetry Mode: Arduino owns physical relay control. Web app receives live sensor, pump, event, and alert data at 9600 baud without sending PUMP commands.',
+      'Physical Control Mode: Arduino D7 Active-LOW relay switches the separate 9V pump (10s fixed cycle + 5s USB heartbeat watchdog).',
 
     // Compact Farm Profile
     farmProfileTitle: 'Farm Profile',
@@ -50,7 +50,7 @@ export const TRANSLATIONS = {
 
     // Advanced Settings & Technical Details (Collapsed)
     advancedSettingsTitle: 'Advanced Settings & Technical Details',
-    irrigationDurationLabel: 'Irrigation Timer (seconds)',
+    irrigationDurationLabel: 'Irrigation Timer (Fixed 10s)',
     lakeRefillDurationLabel: 'Simulated Well→Lake Fill Timer (seconds)',
     techThresholdLabel: 'Effective Dry / Wet Limits',
     techRawAdcLabel: 'Sensor Raw ADC (Pin A0)',
@@ -120,13 +120,16 @@ export const TRANSLATIONS = {
 
     // Motor Status & Irrigation Timer
     motorCardTitle: 'Motor Status & Irrigation Timer',
-    physicalPumpLabel: 'Arduino Relay (Read-Only)',
+    physicalPumpLabel: 'Physical Pump (Pin D7)',
     simMotorLabel: 'SIMULATED MOTOR',
     hwPumpEventLabel: 'Latest Event',
     hwNoEventYet: 'No pump events yet',
-    hwPumpOnMsg: 'Arduino relay is currently ON (controlled by Arduino firmware).',
-    hwPumpOffMsg: 'Arduino relay is currently OFF (controlled by Arduino firmware).',
-    hwPumpDisconnectedMsg: 'Connect Arduino to view live physical pump status.',
+    pumpStartingStatus: 'STARTING (Confirming Relay...)',
+    hwPumpOnMsg: 'Physical pump is ON via Arduino relay (Pin D7).',
+    hwPumpOffMsg: 'Physical pump is OFF via Arduino relay (Pin D7).',
+    hwPumpDisconnectedMsg: 'Connect Arduino to control and monitor the physical pump.',
+    hwWaitingApprovalMsg: 'Suggestion Mode: Click Approve & Start Irrigation to run the physical pump for 10 seconds.',
+    hwAutoRunningMsg: 'Automatic AI Mode: Irrigating via Arduino relay (Pin D7)...',
     pumpOn: 'MOTOR ON',
     pumpOff: 'MOTOR OFF',
     timerLabel: 'Timer',
@@ -139,7 +142,8 @@ export const TRANSLATIONS = {
     refillingMsg: 'Refilling Lake from Well (Simulated — Physical Pump stays OFF)...',
     irrigatingMsg: 'Irrigating crop plot from Lake...',
     insufficientWaterMsg: 'Alert: Both Lake and Well water levels are too low! Pump stays OFF.',
-    completedMsg: 'Irrigation finished! Pump turned OFF automatically.',
+    completedMsg: 'IRRIGATION COMPLETED — Pump turned OFF automatically.',
+    stoppedByFarmerMsg: 'IRRIGATION STOPPED BY FARMER — Pump turned OFF.',
     standbyMsg: 'Motor is OFF — no irrigation needed right now.',
 
     // Collapsible Demo Controls (Simulation Mode only)
@@ -180,10 +184,10 @@ export const TRANSLATIONS = {
     liveDataDisconnected: 'जोडलेले नाही',
     emergencyStop: 'तात्काळ बंद (STOP)',
     emergencyActiveBanner:
-      'सुरक्षा लॉक सक्रिय: सिम्युलेटेड मोटर बंद ठेवली आहे. पुन्हा सुरू करण्यासाठी सुरक्षा लॉक रीसेट करा.',
+      'सुरक्षा लॉक सक्रिय: PUMP:OFF पाठवले आहे आणि प्रत्यक्ष पंप बंद ठेवला आहे. पुन्हा सुरू करण्यासाठी सुरक्षा लॉक रीसेट करा.',
     clearEmergencyStop: 'सुरक्षा लॉक रीसेट करा',
     hwSafetyNote:
-      'रीड-ऑनली टेलिमेट्री मोड: प्रत्यक्ष रिले नियंत्रण Arduino कडे आहे. वेब अॅप 9600 baud वर थेट सेन्सर, पंप, इव्हेंट आणि अलर्ट माहिती वाचते (कोणतेही PUMP आदेश पाठवले जात नाहीत).',
+      'प्रत्यक्ष नियंत्रण मोड: Arduino D7 Active-LOW रिलेद्वारे स्वतंत्र 9V पंप नियंत्रित केला जातो (निश्चित १० सेकंद सायकल + ५ सेकंद USB हार्टबीट सुरक्षा).',
 
     farmProfileTitle: 'शेत माहिती (Farm Profile)',
     cropLabel: 'पीक',
@@ -201,7 +205,7 @@ export const TRANSLATIONS = {
       'जमिनीचा प्रकार शेतकरी निवडतो. सेन्सर फक्त ओलावा मोजतो — तो मातीचा दर्जा, pH किंवा पोषक तत्त्वे मोजत नाही.',
 
     advancedSettingsTitle: 'प्रगत सेटिंग्ज व तांत्रिक माहिती',
-    irrigationDurationLabel: 'सिंचन टायमर (सेकंद)',
+    irrigationDurationLabel: 'सिंचन टायमर (निश्चित १० सेकंद)',
     lakeRefillDurationLabel: 'सिम्युलेटेड विहीर→तलाव टायमर (सेकंद)',
     techThresholdLabel: 'प्रभावी कोरडी / ओलसर मर्यादा',
     techRawAdcLabel: 'सेन्सर Raw ADC (Pin A0)',
@@ -267,13 +271,16 @@ export const TRANSLATIONS = {
     plotLocked: 'सुरक्षा लॉक',
 
     motorCardTitle: 'मोटर स्थिती व सिंचन टायमर',
-    physicalPumpLabel: 'Arduino रिले (Read-Only)',
+    physicalPumpLabel: 'प्रत्यक्ष पंप (Pin D7)',
     simMotorLabel: 'सिम्युलेटेड मोटर',
     hwPumpEventLabel: 'शेवटचा इव्हेंट',
     hwNoEventYet: 'अद्याप कोणताही पंप इव्हेंट नाही',
-    hwPumpOnMsg: 'Arduino रिले सध्या सुरू (ON) आहे (Arduino द्वारे नियंत्रित).',
-    hwPumpOffMsg: 'Arduino रिले सध्या बंद (OFF) आहे (Arduino द्वारे नियंत्रित).',
-    hwPumpDisconnectedMsg: 'प्रत्यक्ष पंप स्थिती पाहण्यासाठी Arduino जोडा.',
+    pumpStartingStatus: 'सुरू होत आहे (पुष्टी प्रतीक्षेत)...',
+    hwPumpOnMsg: 'Arduino रिले (Pin D7) द्वारे प्रत्यक्ष पंप सुरू (ON) आहे.',
+    hwPumpOffMsg: 'Arduino रिले (Pin D7) द्वारे प्रत्यक्ष पंप बंद (OFF) आहे.',
+    hwPumpDisconnectedMsg: 'प्रत्यक्ष पंप चालवण्यासाठी Arduino जोडा.',
+    hwWaitingApprovalMsg: 'सल्ला मोड: १० सेकंद प्रत्यक्ष पंप सुरू करण्यासाठी परवानगी द्या.',
+    hwAutoRunningMsg: 'स्वयंचलित AI मोड: Arduino रिले (Pin D7) द्वारे सिंचन सुरू...',
     pumpOn: 'मोटर सुरू (ON)',
     pumpOff: 'मोटर बंद (OFF)',
     timerLabel: 'टायमर',
@@ -286,7 +293,8 @@ export const TRANSLATIONS = {
     refillingMsg: 'विहिरीतून शेततळे भरत आहे (सिम्युलेटेड — प्रत्यक्ष पंप बंद)...',
     irrigatingMsg: 'शेततळ्यातून पिकाला पाणी देणे सुरू आहे...',
     insufficientWaterMsg: 'सावधान: शेततळे व विहीर दोन्हीमध्ये पाणी कमी आहे! पंप बंद ठेवला आहे.',
-    completedMsg: 'सिंचन पूर्ण झाले! पंप आपोआप बंद केला आहे.',
+    completedMsg: 'सिंचन पूर्ण झाले (IRRIGATION COMPLETED) — पंप आपोआप बंद केला आहे.',
+    stoppedByFarmerMsg: 'शेतकऱ्याने सिंचन थांबवले (IRRIGATION STOPPED BY FARMER) — पंप बंद.',
     standbyMsg: 'मोटर बंद आहे — सध्या सिंचनाची गरज नाही.',
 
     demoSectionTitle: 'प्रात्यक्षिक नियंत्रणे (विद्यार्थी सिम्युलेशन पॅनेल)',

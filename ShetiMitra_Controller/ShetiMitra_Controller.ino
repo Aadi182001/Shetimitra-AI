@@ -5,63 +5,80 @@
   ==============================================================================
 
   PURPOSE:
-  This sketch connects the physical science-exhibition model (soil moisture
-  sensor + water pump via MOSFET driver + optional buzzer) to the ShetiMitra AI
-  web application over USB using the Web Serial API (9600 baud).
+  Connects the physical exhibition model (LM393-based analog soil moisture
+  sensor + Active-LOW 5V single-channel relay + 9V DC water pump) to the
+  ShetiMitra AI web application over USB Serial (9600 baud).
 
-  HARDWARE SAFETY WARNINGS (READ BEFORE WIRING):
-  1. NEVER connect a DC water pump directly to an Arduino pin! Arduino pins can
-     only supply ~20-40 mA, which will permanently damage the UNO R3.
-  2. ALWAYS use a properly rated N-Channel logic-level MOSFET driver module
-     (e.g., IRF520 / IRLZ44N module with flyback diode across the pump).
-  3. Power the water pump from a SEPARATE external DC power supply (e.g., 5V/12V
-     battery pack or adapter), sharing only the common GND with Arduino.
-  4. Pump stays OFF by default on power-up, reset, or USB disconnect.
-  5. Built-in safety timers turn the pump OFF if communication is lost (>5s)
-     or if maximum continuous runtime (60s) is exceeded.
+  Arduino does NOT start the pump autonomously on soil moisture alone. The
+  ShetiMitra AI web application combines soil moisture, weather forecast, crop,
+  soil type, and growth stage, and sends explicit PUMP:ON / PUMP:OFF commands.
 
-  PIN CONNECTIONS:
-  - A0 : Soil Moisture Sensor (Analog Output)
-  - D8 : Pump Control Output (connected to MOSFET Driver Signal / Gate input)
-  - D9 : Optional Piezo Buzzer (+ pin; - pin to GND)
-  - D13: Built-in LED (mirrors pump ON/OFF state)
+  ACTUAL HARDWARE CONNECTIONS:
+  - Soil Sensor VCC -> Arduino 5V
+  - Soil Sensor GND -> Arduino GND
+  - Soil Sensor A0  -> Arduino A0
+  - Relay VCC       -> Arduino 5V
+  - Relay GND       -> Arduino GND
+  - Relay IN        -> Arduino D7 (Active-LOW: LOW = Relay ON, HIGH = Relay OFF)
+  - 9V Pump Supply  -> Switched via Relay COM and NO terminals (NC disconnected)
+  - Optional Buzzer -> Arduino D9 (+), GND (-)
+
+  ELECTRICAL SAFETY NOTES:
+  - Check your relay module's contact current rating before powering heavier loads.
+  - Use a separate 9V pump battery/supply switched through Relay COM & NO.
+  - Add a flyback diode (e.g., 1N4007, cathode to +) across the DC pump terminals
+    to suppress inductive voltage spikes when the relay opens.
+  - Relay stays OFF at boot, reset, USB disconnect (>5s), or after 10s max runtime.
 
   SERIAL PROTOCOL (9600 Baud, Newline '\n' terminated):
-  - Arduino -> Web App (every 1000 ms):
-      SENSOR:RAW=<0-1023>,PCT=<0-100>,VALID=<0|1>,PUMP=<ON|OFF>
+  - Arduino -> Web App:
+      SENSOR:RAW=<0-1023>,PCT=<0-100>,VALID=<0|1>,PUMP=<ON|OFF>,STATE=<state>
+      EVENT:PUMP_STARTED
+      EVENT:PUMP_STOPPED
+      ACK:PUMP_ON / ACK:PUMP_OFF / ACK:PONG / ACK:BUZZ_ALERT / ACK:BUZZ_OK
+      ALERT:COMM_LOST_PUMP_OFF
+      ALERT:PUMP_TIMEOUT_10S_PUMP_OFF
   - Web App -> Arduino:
-      PUMP:ON     -> Turn pump ON (resets safety timers)
-      PUMP:OFF    -> Turn pump OFF immediately
-      PING        -> Keep-alive heartbeat (sent every 1.5s while connected)
-      BUZZ:ALERT  -> Short warning beep
-      BUZZ:OK     -> Short confirmation beep
+      PUMP:ON     -> Activate relay (starts 10s safety timer; ignored if already ON)
+      PUMP:OFF    -> Deactivate relay immediately
+      PING        -> Keep-alive heartbeat (sent every ~1.5s while connected)
+      BUZZ:ALERT  -> Optional warning beep
+      BUZZ:OK     -> Optional confirmation beep
   ==============================================================================
 */
 
 // --- Pin Definitions ---
 const int SOIL_SENSOR_PIN = A0;
-const int PUMP_PIN        = 8;           // Dedicated pump control output pin (D8)
-const int BUZZER_PIN      = 9;           // Optional buzzer alert pin (D9)
-const int STATUS_LED_PIN  = LED_BUILTIN; // Pin 13 onboard LED
+const int RELAY_PIN       = 7;           // Relay IN connected to Digital Pin D7
+const int BUZZER_PIN      = 9;           // Optional piezo buzzer on D9
+const int STATUS_LED_PIN  = LED_BUILTIN; // Pin 13 onboard LED mirrors pump state
 
-// --- Sensor Calibration Constants (Adjust for your physical sensor) ---
-// Capacitive Soil Moisture Sensor v1.2 typical readings:
-//   Dry air / very dry soil ~ 800 - 900
-//   Wet soil / water        ~ 300 - 400
+// --- Active-LOW Relay Logic ---
+const int RELAY_ON  = LOW;
+const int RELAY_OFF = HIGH;
+
+// --- Sensor Calibration Constants (Adjust for your LM393 / analog sensor) ---
+// Typical analog soil moisture readings:
+//   Dry air / dry soil ~ 850
+//   Wet soil / water   ~ 350
 const int SOIL_DRY_RAW = 850;
 const int SOIL_WET_RAW = 350;
 
-// Thresholds to detect disconnected/shorted sensor wiring
+// Thresholds to detect disconnected or shorted sensor wiring
 const int SENSOR_MIN_VALID = 15;
 const int SENSOR_MAX_VALID = 1010;
 
-// --- Safety Timers ---
-const unsigned long SENSOR_SEND_INTERVAL_MS = 1000;  // Send reading every 1 second
-const unsigned long COMM_TIMEOUT_MS         = 5000;  // Turn pump OFF if no PING for 5s
-const unsigned long MAX_PUMP_RUNTIME_MS     = 60000; // Hard safety cap: 60 seconds
+// --- Safety Timers (milliseconds) ---
+const unsigned long SENSOR_SEND_INTERVAL_MS = 1000;  // Send telemetry every 1s
+const unsigned long COMM_TIMEOUT_MS         = 5000;  // Stop pump if no PING for >5s
+const unsigned long MAX_PUMP_RUNTIME_MS     = 10000; // Independent 10s max cycle timer
 
 // --- Internal State Variables ---
 bool pumpIsOn = false;
+int lastRawValue = 0;
+int lastMoisturePct = 0;
+bool lastSensorValid = false;
+
 unsigned long lastSensorSendTime = 0;
 unsigned long lastHeartbeatTime  = 0;
 unsigned long pumpStartTime      = 0;
@@ -69,9 +86,10 @@ unsigned long pumpStartTime      = 0;
 String incomingCommand = "";
 
 void setup() {
-  // 1. SAFETY FIRST: Force pump OFF before anything else!
-  pinMode(PUMP_PIN, OUTPUT);
-  digitalWrite(PUMP_PIN, LOW);
+  // 1. SAFETY FIRST: Pre-load HIGH (OFF) before setting OUTPUT to avoid boot glitch
+  digitalWrite(RELAY_PIN, RELAY_OFF);
+  pinMode(RELAY_PIN, OUTPUT);
+  digitalWrite(RELAY_PIN, RELAY_OFF);
 
   pinMode(BUZZER_PIN, OUTPUT);
   digitalWrite(BUZZER_PIN, LOW);
@@ -79,52 +97,50 @@ void setup() {
   pinMode(STATUS_LED_PIN, OUTPUT);
   digitalWrite(STATUS_LED_PIN, LOW);
 
-  // 2. Start USB Serial Communication
+  // 2. Initialize USB Serial Communication at 9600 baud
   Serial.begin(9600);
   incomingCommand.reserve(64);
 
-  // Brief startup beep to confirm Arduino is ready (pump stays OFF)
-  beepBuzzer(1, 80);
-
-  Serial.println("STATUS:READY,PUMP=OFF");
+  beepBuzzer(1, 60);
+  Serial.println("STATUS:READY,PUMP=OFF,STATE=STANDBY");
 }
 
 void loop() {
   unsigned long now = millis();
 
-  // 1. Read any incoming commands from the Web App
+  // 1. Process incoming commands from the Web Application
   readSerialCommands(now);
 
-  // 2. Check hardware safety timers if the pump is currently ON
+  // 2. Enforce independent hardware safety timers while pump is ON
   if (pumpIsOn) {
-    // Safety Check A: Communication lost?
+    // Safety Check A: Communication lost (> 5 seconds without PING or command)
     if (now - lastHeartbeatTime > COMM_TIMEOUT_MS) {
       setPumpState(false);
-      Serial.println("SAFETY:COMM_LOST_PUMP_OFF");
+      Serial.println("EVENT:PUMP_STOPPED");
+      Serial.println("ALERT:COMM_LOST_PUMP_OFF");
       beepBuzzer(2, 120);
     }
-    // Safety Check B: Exceeded maximum safe motor runtime?
-    else if (now - pumpStartTime > MAX_PUMP_RUNTIME_MS) {
+    // Safety Check B: Independent 10-second maximum irrigation runtime
+    else if (now - pumpStartTime >= MAX_PUMP_RUNTIME_MS) {
       setPumpState(false);
-      Serial.println("SAFETY:MAX_RUNTIME_PUMP_OFF");
-      beepBuzzer(3, 100);
+      Serial.println("EVENT:PUMP_STOPPED");
+      Serial.println("ALERT:PUMP_TIMEOUT_10S_PUMP_OFF");
+      beepBuzzer(3, 90);
     }
   }
 
-  // 3. Periodically read soil sensor and report to Web App
+  // 3. Periodically sample soil moisture sensor and emit telemetry
   if (now - lastSensorSendTime >= SENSOR_SEND_INTERVAL_MS) {
     lastSensorSendTime = now;
     sendSoilReading();
   }
 }
 
-// Reads newline-terminated commands from USB Serial
 void readSerialCommands(unsigned long now) {
   while (Serial.available() > 0) {
     char ch = (char)Serial.read();
-
     if (ch == '\r') {
-      continue; // Ignore carriage return
+      continue;
     }
 
     if (ch == '\n') {
@@ -133,40 +149,45 @@ void readSerialCommands(unsigned long now) {
         handleCommand(incomingCommand, now);
       }
       incomingCommand = "";
-    } else {
-      if (incomingCommand.length() < 60) {
-        incomingCommand += ch;
-      }
+    } else if (incomingCommand.length() < 60) {
+      incomingCommand += ch;
     }
   }
 }
 
-// Processes a single command string
 void handleCommand(const String& cmd, unsigned long now) {
-  // Any valid command counts as active communication
-  lastHeartbeatTime = now;
-
+  // Any recognized serial command refreshes the communication watchdog
   if (cmd == "PUMP:ON") {
+    lastHeartbeatTime = now;
+    // IMPORTANT: Do NOT reset or extend pumpStartTime if pump is already running
     if (!pumpIsOn) {
-      setPumpState(true);
       pumpStartTime = now;
+      setPumpState(true);
+      Serial.println("EVENT:PUMP_STARTED");
       beepBuzzer(1, 60);
     }
     Serial.println("ACK:PUMP_ON");
   }
   else if (cmd == "PUMP:OFF") {
-    setPumpState(false);
+    lastHeartbeatTime = now;
+    if (pumpIsOn) {
+      setPumpState(false);
+      Serial.println("EVENT:PUMP_STOPPED");
+    }
     Serial.println("ACK:PUMP_OFF");
   }
   else if (cmd == "PING") {
+    lastHeartbeatTime = now;
     Serial.println("ACK:PONG");
   }
   else if (cmd == "BUZZ:ALERT") {
-    beepBuzzer(2, 120);
+    lastHeartbeatTime = now;
+    beepBuzzer(2, 100);
     Serial.println("ACK:BUZZ_ALERT");
   }
   else if (cmd == "BUZZ:OK") {
-    beepBuzzer(1, 70);
+    lastHeartbeatTime = now;
+    beepBuzzer(1, 60);
     Serial.println("ACK:BUZZ_OK");
   }
   else {
@@ -175,14 +196,25 @@ void handleCommand(const String& cmd, unsigned long now) {
   }
 }
 
-// Safely controls the MOSFET gate pin and onboard indicator LED
 void setPumpState(bool turnOn) {
   pumpIsOn = turnOn;
-  digitalWrite(PUMP_PIN, turnOn ? HIGH : LOW);
+  digitalWrite(RELAY_PIN, turnOn ? RELAY_ON : RELAY_OFF);
   digitalWrite(STATUS_LED_PIN, turnOn ? HIGH : LOW);
 }
 
-// Reads analog soil moisture sensor (averaged over 5 samples for stability)
+const char* determineStateLabel() {
+  if (!lastSensorValid) {
+    return "SENSOR_FAULT";
+  }
+  if (pumpIsOn) {
+    return "IRRIGATING";
+  }
+  if (lastMoisturePct < 35) {
+    return "DRY_NEED_WATER";
+  }
+  return "MOISTURE_OK";
+}
+
 void sendSoilReading() {
   long sum = 0;
   const int samples = 5;
@@ -190,37 +222,32 @@ void sendSoilReading() {
     sum += analogRead(SOIL_SENSOR_PIN);
     delay(5);
   }
-  int rawValue = (int)(sum / samples);
+  lastRawValue = (int)(sum / samples);
 
-  // Check if sensor reading looks electrically valid
-  bool isValid = (rawValue >= SENSOR_MIN_VALID && rawValue <= SENSOR_MAX_VALID);
+  lastSensorValid = (lastRawValue >= SENSOR_MIN_VALID && lastRawValue <= SENSOR_MAX_VALID);
 
-  // Map raw ADC value to 0% (Dry) .. 100% (Wet)
-  int moisturePct = map(rawValue, SOIL_DRY_RAW, SOIL_WET_RAW, 0, 100);
-  moisturePct = constrain(moisturePct, 0, 100);
-
-  if (!isValid) {
-    moisturePct = 0;
-  }
+  int pct = map(lastRawValue, SOIL_DRY_RAW, SOIL_WET_RAW, 0, 100);
+  lastMoisturePct = lastSensorValid ? constrain(pct, 0, 100) : 0;
 
   Serial.print("SENSOR:RAW=");
-  Serial.print(rawValue);
+  Serial.print(lastRawValue);
   Serial.print(",PCT=");
-  Serial.print(moisturePct);
+  Serial.print(lastMoisturePct);
   Serial.print(",VALID=");
-  Serial.print(isValid ? 1 : 0);
+  Serial.print(lastSensorValid ? 1 : 0);
   Serial.print(",PUMP=");
-  Serial.println(pumpIsOn ? "ON" : "OFF");
+  Serial.print(pumpIsOn ? "ON" : "OFF");
+  Serial.print(",STATE=");
+  Serial.println(determineStateLabel());
 }
 
-// Plays short non-blocking-style audible alerts on the optional buzzer
 void beepBuzzer(int count, int durationMs) {
   for (int i = 0; i < count; i++) {
     digitalWrite(BUZZER_PIN, HIGH);
     delay(durationMs);
     digitalWrite(BUZZER_PIN, LOW);
     if (i < count - 1) {
-      delay(80);
+      delay(70);
     }
   }
 }

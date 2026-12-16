@@ -82,7 +82,7 @@
           </div>
 
           <p class="safety-note" id="txt-hw-safety-note">
-            Read-Only Telemetry Mode: Arduino owns physical relay control. Web app receives live sensor, pump, event, and alert data at 9600 baud without sending PUMP commands.
+            Physical Control Mode: Arduino D7 Active-LOW relay controls the 9V pump (10s fixed cycle + 5s USB heartbeat watchdog).
           </p>
         </section>
 
@@ -146,9 +146,9 @@
             <div class="advanced-grid">
               <div class="form-group">
                 <label id="txt-irrigation-timer-label" for="input-irrigation-sec">
-                  Irrigation Timer (seconds)
+                  Irrigation Timer (Fixed 10s)
                 </label>
-                <input id="input-irrigation-sec" type="number" min="3" max="60" value="10" />
+                <input id="input-irrigation-sec" type="number" min="10" max="10" value="10" readonly disabled />
               </div>
 
               <div class="form-group">

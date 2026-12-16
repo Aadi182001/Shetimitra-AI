@@ -1,7 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import {
   ArduinoSerialService,
+  ALLOWED_SERIAL_COMMANDS,
   parseSerialLine,
   formatSerialError
 } from '../src/services/serialService.js';
@@ -48,7 +50,7 @@ test('parseSerialLine rejects VALID=0 or out-of-range/corrupted SENSOR values wi
   assert.equal(emptyBody.kind, 'malformed');
 });
 
-test('parseSerialLine distinguishes EVENT, ALERT, and startup messages from SENSOR lines', () => {
+test('parseSerialLine distinguishes EVENT, ALERT, ACK, and startup messages from SENSOR lines', () => {
   const started = parseSerialLine('EVENT:PUMP_STARTED');
   assert.equal(started.kind, 'event');
   assert.equal(started.type, 'PUMP_STARTED');
@@ -57,22 +59,30 @@ test('parseSerialLine distinguishes EVENT, ALERT, and startup messages from SENS
   assert.equal(stopped.kind, 'event');
   assert.equal(stopped.type, 'PUMP_STOPPED');
 
-  const alert = parseSerialLine('ALERT:PUMP_TIMEOUT_LOCKOUT_RESET_ARDUINO_TO_CLEAR');
+  const alert = parseSerialLine('ALERT:PUMP_TIMEOUT_10S_PUMP_OFF');
   assert.equal(alert.kind, 'alert');
-  assert.equal(alert.code, 'PUMP_TIMEOUT_LOCKOUT_RESET_ARDUINO_TO_CLEAR');
+  assert.equal(alert.code, 'PUMP_TIMEOUT_10S_PUMP_OFF');
 
-  const startup = parseSerialLine('ShetiMitra Arduino Booting...');
-  assert.equal(startup.kind, 'startup_or_text');
+  const ackOn = parseSerialLine('ACK:PUMP_ON');
+  assert.equal(ackOn.kind, 'ack');
+  assert.equal(ackOn.code, 'PUMP_ON');
+
+  const ackPong = parseSerialLine('ACK:PONG');
+  assert.equal(ackPong.kind, 'ack');
+  assert.equal(ackPong.code, 'PONG');
+
+  const startup = parseSerialLine('STATUS:READY,PUMP=OFF,STATE=STANDBY');
+  assert.equal(startup.kind, 'status');
 });
 
-test('ArduinoSerialService handles chunked serial streams, events, alerts, and cleanup with mocked port', async () => {
+test('ArduinoSerialService whitelists outgoing commands, enables PING heartbeat, and cleans up on disconnect', async () => {
   const encoder = new TextEncoder();
   const chunks = [
-    encoder.encode('Booting Arduino...\r\nSENSOR:RAW=40'),
+    encoder.encode('STATUS:READY,PUMP=OFF,STATE=STANDBY\r\nSENSOR:RAW=40'),
     encoder.encode('6,PCT=88,VALID=1,PUMP=OFF,STATE=MOISTURE_OK\r\n'),
-    encoder.encode('EVENT:PUMP_STARTED\n'),
-    encoder.encode('SENSOR:RAW=820,PCT=20,VALID=1,PUMP=ON,STATE=DRY_IRRIGATING\n'),
-    encoder.encode('ALERT:PUMP_TIMEOUT_LOCKOUT_RESET_ARDUINO_TO_CLEAR\n')
+    encoder.encode('ACK:PUMP_ON\nEVENT:PUMP_STARTED\n'),
+    encoder.encode('SENSOR:RAW=820,PCT=20,VALID=1,PUMP=ON,STATE=IRRIGATING\n'),
+    encoder.encode('ALERT:PUMP_TIMEOUT_10S_PUMP_OFF\n')
   ];
 
   let chunkIdx = 0;
@@ -140,44 +150,58 @@ test('ArduinoSerialService handles chunked serial streams, events, alerts, and c
   const sensors = [];
   const events = [];
   const alerts = [];
+  const acks = [];
   const statuses = [];
 
   const svc = new ArduinoSerialService({
     onSensorData: (d) => sensors.push(d),
     onEvent: (e) => events.push(e),
     onAlert: (a) => alerts.push(a),
-    onStatusChange: (connected, meta) => statuses.push({ connected, meta })
+    onAck: (k) => acks.push(k),
+    onStatusChange: (connected, meta) => statuses.push({ connected, meta }),
+    enableHeartbeat: true
   });
 
   await svc.connect(mockSerialApi);
   assert.equal(mockPort.openedOptions.baudRate, 9600);
   assert.equal(svc.isConnected, true);
+  assert.ok(svc.heartbeatTimer !== null, 'PING heartbeat timer should start on connect');
+
+  // On connect, PUMP:OFF is sent as safety safeguard
+  assert.equal(written[0], 'PUMP:OFF\n');
 
   // Prevent simultaneous double-open
   await assert.rejects(() => svc.connect(mockSerialApi), /already active/);
 
-  // Wait briefly for readLoop to consume all mocked chunks
   await new Promise((r) => setTimeout(r, 30));
 
   assert.equal(sensors.length, 2);
   assert.equal(sensors[0].raw, 406);
   assert.equal(sensors[0].moisturePct, 88);
-  assert.equal(sensors[0].arduinoState, 'MOISTURE_OK');
   assert.equal(sensors[1].hwPumpOn, true);
 
   assert.equal(events.length, 1);
   assert.equal(events[0].type, 'PUMP_STARTED');
 
+  assert.equal(acks.length, 1);
+  assert.equal(acks[0].code, 'PUMP_ON');
+
   assert.equal(alerts.length, 1);
-  assert.equal(alerts[0].code, 'PUMP_TIMEOUT_LOCKOUT_RESET_ARDUINO_TO_CLEAR');
+  assert.equal(alerts[0].code, 'PUMP_TIMEOUT_10S_PUMP_OFF');
 
-  // Ensure PUMP commands are blocked at software level
-  assert.equal(await svc.sendCommand('PUMP:ON'), false);
-  assert.equal(await svc.sendCommand('PUMP:OFF'), false);
-  assert.equal(written.length, 0);
+  // Whitelisted commands succeed; arbitrary commands are blocked
+  assert.equal(await svc.sendCommand('PUMP:ON'), true);
+  assert.equal(await svc.sendCommand('BUZZ:OK'), true);
+  assert.equal(await svc.sendCommand('ARBITRARY:CMD'), false);
+  assert.equal(await svc.sendCommand('DIGITAL_WRITE:7:0'), false);
+  assert.ok(written.includes('PUMP:ON\n'));
+  assert.ok(written.includes('BUZZ:OK\n'));
+  assert.ok(!written.some((w) => w.includes('ARBITRARY') || w.includes('DIGITAL_WRITE')));
+  assert.deepEqual([...ALLOWED_SERIAL_COMMANDS].sort(), ['BUZZ:ALERT', 'BUZZ:OK', 'PING', 'PUMP:OFF', 'PUMP:ON']);
 
-  // Test clean disconnect releases locks and port
+  // Disconnect sends PUMP:OFF and releases locks and port
   await svc.disconnect();
+  assert.equal(written.at(-1), 'PUMP:OFF\n');
   assert.equal(svc.isConnected, false);
   assert.equal(readerCanceled, true);
   assert.equal(readerReleased, true);
@@ -186,7 +210,7 @@ test('ArduinoSerialService handles chunked serial streams, events, alerts, and c
   assert.equal(statuses.at(-1).connected, false);
 });
 
-test('ArduinoSerialService handles errors and unexpected USB disconnect cleanly', async () => {
+test('ArduinoSerialService handles unexpected USB disconnect and error cases cleanly', async () => {
   const svc = new ArduinoSerialService();
   await assert.rejects(() => svc.connect(undefined), /Web Serial API is not supported/);
 
@@ -200,4 +224,20 @@ test('ArduinoSerialService handles errors and unexpected USB disconnect cleanly'
   assert.match(formatSerialError({ name: 'NotFoundError' }), /No Arduino port selected/);
   assert.match(formatSerialError({ name: 'SecurityError' }), /Permission denied/);
   assert.match(formatSerialError({ name: 'InvalidStateError' }), /already occupied/);
+});
+
+test('Arduino firmware enforces D7 Active-LOW relay, 10s independent timeout, and 5s comm watchdog', () => {
+  const ino = fs.readFileSync(
+    new URL('../ShetiMitra_Controller/ShetiMitra_Controller.ino', import.meta.url),
+    'utf8'
+  );
+  assert.match(ino, /RELAY_PIN\s*=\s*7/);
+  assert.match(ino, /RELAY_ON\s*=\s*LOW/);
+  assert.match(ino, /RELAY_OFF\s*=\s*HIGH/);
+  assert.match(ino, /COMM_TIMEOUT_MS\s*=\s*5000/);
+  assert.match(ino, /MAX_PUMP_RUNTIME_MS\s*=\s*10000/);
+  // Repeated PUMP:ON does not extend timer because pumpStartTime is inside if (!pumpIsOn)
+  assert.match(ino, /if\s*\(!pumpIsOn\)\s*\{[\s\S]*pumpStartTime\s*=\s*now/);
+  assert.match(ino, /ALERT:COMM_LOST_PUMP_OFF/);
+  assert.match(ino, /ALERT:PUMP_TIMEOUT_10S_PUMP_OFF/);
 });

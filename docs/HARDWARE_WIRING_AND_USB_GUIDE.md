@@ -2,64 +2,69 @@
 
 ## 1. Required Components
 - **Arduino UNO R3** + USB-B Cable
-- **Soil Moisture Sensor** (Capacitive v1.2 recommended, or resistive module)
-- **N-Channel Logic-Level MOSFET Driver Module** (e.g., IRF520 / IRLZ44N module) + **Flyback Diode** (1N4007 across pump terminals if not built into driver)
-- **5V / 12V Mini DC Water Pump** (Submersible or inline)
-- **Separate External Power Supply** for the pump (e.g., 5V 2A adapter or 9V/12V battery pack)
-- **Optional Piezo Buzzer** (active 5V buzzer for alert beeps)
+- **LM393-Based Soil Moisture Sensor** (with analog output `A0`)
+- **Single-Channel 5V Relay Module** (**Active-LOW**: `LOW = Relay ON`, `HIGH = Relay OFF`)
+- **9V DC Water Pump** (Red = Positive `+`, Black = Negative `-`)
+- **Separate 9V Demonstration Power Supply / Battery** for the pump
+- **Flyback Diode** (e.g., `1N4007` across pump terminals, cathode to `+`) for motor spike suppression
+- **Optional Piezo Buzzer** (`D9` `+`, `GND` `-`)
 - Jumper wires & breadboard
 
 ---
 
 ## 2. Wiring Connections
 
-> ⚠️ **CRITICAL SAFETY RULE:**
-> **NEVER** connect the water pump directly to an Arduino digital pin (`D8`) or Arduino's `5V` pin! Motor current can permanently damage the Arduino UNO R3. Always use a **MOSFET driver** and a **separate external power supply** for the pump.
+> ⚠️ **ELECTRICAL SAFETY RULES:**
+> 1. **NEVER** power the 9V DC water pump directly from an Arduino I/O pin or Arduino `5V` pin! Always switch the separate 9V motor supply through the relay contacts (**`COM`** and **`NO`**).
+> 2. Verify your relay module's printed contact current rating (e.g., `10A 30VDC`) before connecting any load.
+> 3. Place a **flyback diode** (`1N4007`) across the pump terminals (striped/cathode side to Pump `+`, anode to Pump `-`) to protect the relay contacts and Arduino from inductive voltage spikes when the motor switches off.
+> 4. **Simulated Water Tanks**: Farm Lake and Well water levels are **simulated in software** — no physical water-level sensors are installed on the tanks.
 
-| Component | Pin on Component | Connect To Arduino / Power |
+| Component | Pin / Terminal | Connect To |
 | :--- | :--- | :--- |
-| **Soil Moisture Sensor** | `VCC` | Arduino `5V` |
-| **Soil Moisture Sensor** | `GND` | Arduino `GND` |
-| **Soil Moisture Sensor** | `AOUT` / `SIG` | Arduino **`A0`** |
-| **MOSFET Driver Module** | `SIG` / `IN` | Arduino **`D8`** |
-| **MOSFET Driver Module** | `GND` | Arduino **`GND`** *(Common Ground)* |
-| **MOSFET Driver Module** | `V+ / VIN` | External Pump Power **`+`** |
-| **MOSFET Driver Module** | `GND (Power)` | External Pump Power **`-`** *(shared with Arduino GND)* |
-| **DC Water Pump** | `Pump +` / `Pump -` | MOSFET Output **`OUT+` / `OUT-`** *(with flyback diode)* |
-| **Optional Buzzer** | `+` (Positive) | Arduino **`D9`** |
-| **Optional Buzzer** | `-` (Negative) | Arduino **`GND`** |
+| **Soil Moisture Sensor** | `VCC` | Arduino **`5V`** |
+| **Soil Moisture Sensor** | `GND` | Arduino **`GND`** |
+| **Soil Moisture Sensor** | `A0` (Analog Output) | Arduino **`A0`** |
+| **5V Relay Module** | `VCC` | Arduino **`5V`** |
+| **5V Relay Module** | `GND` | Arduino **`GND`** |
+| **5V Relay Module** | `IN` | Arduino **`D7`** *(Active-LOW: `LOW = ON`, `HIGH = OFF`)* |
+| **9V Pump Supply** | `Battery +` | Relay **`COM`** |
+| **9V DC Water Pump** | `Red Wire (+)` | Relay **`NO`** *(Normally Open; leave `NC` disconnected)* |
+| **9V DC Water Pump** | `Black Wire (-)` | 9V Battery **`-`** |
+| **Optional Buzzer** | `+` / `-` | Arduino **`D9`** / Arduino **`GND`** |
 
 ---
 
 ## 3. Uploading the Arduino Sketch
 
 1. Install **Arduino IDE** (v1.8 or v2.x).
-2. Open the file:
-   `ShetiMitra_Controller/ShetiMitra_Controller.ino`
+2. Open [`ShetiMitra_Controller/ShetiMitra_Controller.ino`](../ShetiMitra_Controller/ShetiMitra_Controller.ino).
 3. In Arduino IDE:
    - Go to **Tools → Board** and select **Arduino Uno**.
-   - Go to **Tools → Port** and select your Arduino's COM port (e.g., `COM3`, `COM4`, or `/dev/ttyACM0`).
+   - Go to **Tools → Port** and select your Arduino's COM port (e.g., `COM7`).
 4. Click **Upload** (→).
-5. Once uploaded, **close the Arduino Serial Monitor** (only one program can use the USB port at a time!).
+5. Once uploaded, **close the Arduino Serial Monitor** (only one application can access the USB COM port at a time).
 
 ---
 
 ## 4. Connecting Arduino to ShetiMitra AI via USB
 
-1. Start the web app (`npm run dev`) and open it in **Google Chrome** or **Microsoft Edge**.
-2. Plug the Arduino UNO R3 into your laptop using the USB cable.
-3. In the top bar of **ShetiMitra AI**, click **🔌 Connect Arduino (USB)**.
-4. Select your **Arduino UNO (COMx)** port in the browser popup and click **Connect**.
-5. Notice the top status badge switches to **HARDWARE MODE (ARDUINO)** and **Arduino Connected (USB)**, and the soil moisture card displays the **LIVE SENSOR** badge along with Raw ADC values.
-6. **Safety Check**: When Arduino connects, the pump always remains **OFF** by default and will **not** auto-start on reconnect until you approve or trigger a fresh check.
+1. Start the web app (`npm run dev` or `npm.cmd run dev`) and open `http://localhost:5173` in **Google Chrome** or **Microsoft Edge**.
+2. Plug the Arduino UNO R3 into your laptop via USB.
+3. Click **Hardware Mode** in the top header.
+4. Click **Connect Arduino**, choose your Arduino UNO R3 USB port (e.g., `COM7`), and click **Connect**.
+5. Confirm:
+   - `Arduino Connection: CONNECTED` and `Live Data: RECEIVING` appear.
+   - Soil Moisture shows the pulsing green dot, **LIVE SENSOR**, `Raw ADC`, moisture `%`, `Pump Status: OFF`, and `Arduino State`.
+   - At connection, the physical relay remains **OFF** until fresh valid telemetry arrives and either the farmer approves (**Suggestion Mode**) or **Automatic AI Mode** starts a **10-second** cycle.
 
 ---
 
 ## 5. Calibrating Your Soil Sensor (Optional)
 
-In `ShetiMitra_Controller.ino`, you can adjust these two lines if your sensor reads different dry/wet numbers:
+In `ShetiMitra_Controller.ino`, adjust these calibration constants if your sensor reads different dry/wet numbers:
 ```cpp
 const int SOIL_DRY_RAW = 850; // Reading in dry air / dry soil
 const int SOIL_WET_RAW = 350; // Reading in wet soil / cup of water
 ```
-To test: connect Arduino in ShetiMitra AI and read the **Raw ADC** number displayed on the Soil Moisture card when dry vs. dipped in moist soil, then update those constants and re-upload.
+Read the **Raw ADC** value displayed on the Soil Moisture card when dry vs. dipped in water, update those constants, and re-upload.

@@ -2,11 +2,15 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { TRANSLATIONS } from '../src/data/translations.js';
-import { DEFAULT_SETTINGS } from '../src/services/storageService.js';
+import { DEFAULT_SETTINGS, loadSettings } from '../src/services/storageService.js';
 import { buildSimulatedWeather } from '../src/services/weatherService.js';
 import { parseSerialLine } from '../src/services/serialService.js';
 import { evaluateFarmDecision, RECOMMENDATION_CODES } from '../src/engine/decisionEngine.js';
-import { WaterFlowManager, FLOW_STATES } from '../src/engine/waterFlowManager.js';
+import {
+  WaterFlowManager,
+  FLOW_STATES,
+  FIXED_IRRIGATION_SEC
+} from '../src/engine/waterFlowManager.js';
 import { DEMO_SCENARIOS } from '../src/demo/scenarios.js';
 
 test('index.html has all DOM IDs referenced by src/main.js and translations match', () => {
@@ -22,69 +26,275 @@ test('index.html has all DOM IDs referenced by src/main.js and translations matc
   const mrKeys = Object.keys(TRANSLATIONS.mr).sort();
   assert.deepEqual(enKeys, mrKeys);
   assert.equal(DEFAULT_SETTINGS.operatingMode, 'suggestion');
+  assert.equal(DEFAULT_SETTINGS.irrigationDurationSec, 10);
+  assert.equal(FIXED_IRRIGATION_SEC, 10);
 });
 
-test('Hardware Mode decision engine evaluates live Arduino telemetry + simulated weather presets', () => {
-  const dryTelemetry = parseSerialLine('SENSOR:RAW=860,PCT=18,VALID=1,PUMP=OFF,STATE=DRY');
-  const wetTelemetry = parseSerialLine('SENSOR:RAW=406,PCT=88,VALID=1,PUMP=OFF,STATE=MOISTURE_OK');
-  const moistTelemetry = parseSerialLine('SENSOR:RAW=520,PCT=58,VALID=1,PUMP=OFF,STATE=MOISTURE_OK');
-  const invalidTelemetry = parseSerialLine('SENSOR:RAW=0,PCT=0,VALID=0,PUMP=OFF,STATE=FAULT');
+test('loadSettings enforces fixed 10s duration even if old storage has longer value', () => {
+  const prevStorage = globalThis.localStorage;
+  globalThis.localStorage = {
+    getItem: () => JSON.stringify({ irrigationDurationSec: 45, operatingMode: 'auto' }),
+    setItem: () => {}
+  };
+  try {
+    const loaded = loadSettings();
+    assert.equal(loaded.irrigationDurationSec, 10);
+    assert.equal(loaded.operatingMode, 'auto');
+  } finally {
+    globalThis.localStorage = prevStorage;
+  }
+});
 
-  const clearWeather = buildSimulatedWeather('clear', 'Pune');
-  const heavyRain = buildSimulatedWeather('heavy_rain', 'Pune');
+test('Test A: Suggestion Mode waits for farmer approval, runs 10s pump cycle, then stops', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+
+  const dryTelemetry = parseSerialLine('SENSOR:RAW=860,PCT=18,VALID=1,PUMP=OFF,STATE=DRY_NEED_WATER');
+  const decision = evaluateFarmDecision({
+    moisturePct: dryTelemetry.moisturePct,
+    sensorValid: dryTelemetry.valid,
+    weather: buildSimulatedWeather('clear', 'Pune'),
+    cropId: 'cotton',
+    stageId: 'flowering',
+    soilId: 'black'
+  });
+  assert.equal(decision.code, RECOMMENDATION_CODES.IRRIGATE_NOW);
+
+  const pumpLog = [];
+  const wf = new WaterFlowManager({
+    onStateChange: () => {},
+    onPumpControl: async (on, reason) => pumpLog.push({ on, reason }),
+    onLog: () => {}
+  });
+
+  await wf.evaluateFlow({
+    decision,
+    lakePct: 80,
+    wellPct: 85,
+    operatingMode: 'suggestion',
+    lakeRefillDurationSec: 6,
+    onLakeRefilled: () => {}
+  });
+
+  // Pump remains OFF before approval
+  assert.equal(wf.getSnapshot().flowState, FLOW_STATES.WAITING_APPROVAL);
+  assert.equal(wf.getSnapshot().pumpRunning, false);
+  assert.equal(pumpLog.at(-1).on, false);
+
+  // Farmer approves
+  await wf.approveAndStartIrrigation();
+  assert.equal(wf.getSnapshot().flowState, FLOW_STATES.IRRIGATING);
+  assert.equal(wf.getSnapshot().remainingSec, 10);
+  assert.equal(pumpLog.at(-1).on, true);
+
+  // Repeated sensor reading mid-cycle must NOT restart the 10s timer
+  t.mock.timers.tick(3000);
+  assert.equal(wf.getSnapshot().remainingSec, 7);
+  await wf.evaluateFlow({
+    decision,
+    lakePct: 80,
+    wellPct: 85,
+    operatingMode: 'suggestion',
+    lakeRefillDurationSec: 6,
+    onLakeRefilled: () => {}
+  });
+  assert.equal(wf.getSnapshot().remainingSec, 7);
+
+  // Remaining 7 seconds complete -> turns OFF automatically
+  t.mock.timers.tick(7000);
+  assert.equal(wf.getSnapshot().flowState, FLOW_STATES.COMPLETED);
+  assert.equal(wf.getSnapshot().pumpRunning, false);
+  assert.equal(pumpLog.at(-1).on, false);
+  wf.clearTimers();
+});
+
+test('Test B: Automatic AI Mode starts 10s cycle automatically and locks against repeated restarts', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+
+  const dryTelemetry = parseSerialLine('SENSOR:RAW=860,PCT=18,VALID=1,PUMP=OFF,STATE=DRY_NEED_WATER');
+  const decision = evaluateFarmDecision({
+    moisturePct: dryTelemetry.moisturePct,
+    sensorValid: dryTelemetry.valid,
+    weather: buildSimulatedWeather('clear', 'Pune'),
+    cropId: 'cotton',
+    stageId: 'flowering',
+    soilId: 'black'
+  });
+
+  const pumpLog = [];
+  const wf = new WaterFlowManager({
+    onStateChange: () => {},
+    onPumpControl: async (on, reason) => pumpLog.push({ on, reason }),
+    onLog: () => {}
+  });
+
+  // On reconnect, safety lock keeps pump OFF until fresh telemetry clears it
+  wf.engageReconnectSafetyLock();
+  await wf.evaluateFlow({
+    decision,
+    lakePct: 80,
+    wellPct: 85,
+    operatingMode: 'auto',
+    lakeRefillDurationSec: 6,
+    onLakeRefilled: () => {}
+  });
+  assert.equal(wf.getSnapshot().pumpRunning, false, 'Reconnect lock keeps pump OFF until cleared');
+
+  // Fresh telemetry clears reconnect safety lock -> Automatic mode starts 10s cycle
+  wf.clearReconnectSafetyLock();
+  await wf.evaluateFlow({
+    decision,
+    lakePct: 80,
+    wellPct: 85,
+    operatingMode: 'auto',
+    lakeRefillDurationSec: 6,
+    onLakeRefilled: () => {}
+  });
+  assert.equal(wf.getSnapshot().flowState, FLOW_STATES.IRRIGATING);
+  assert.equal(wf.getSnapshot().remainingSec, 10);
+  assert.equal(pumpLog.at(-1).on, true);
+
+  // Finish 10s cycle
+  t.mock.timers.tick(10000);
+  assert.equal(wf.getSnapshot().flowState, FLOW_STATES.COMPLETED);
+  assert.equal(pumpLog.at(-1).on, false);
+
+  // New sensor readings while soil is still dry MUST NOT restart pump automatically
+  const onCountBefore = pumpLog.filter((p) => p.on).length;
+  await wf.evaluateFlow({
+    decision,
+    lakePct: 80,
+    wellPct: 85,
+    operatingMode: 'auto',
+    lakeRefillDurationSec: 6,
+    onLakeRefilled: () => {}
+  });
+  assert.equal(wf.getSnapshot().pumpRunning, false);
+  assert.equal(pumpLog.filter((p) => p.on).length, onCountBefore);
+  wf.clearTimers();
+});
+
+test('Tests C, D, E: Rain expected, sufficient moisture, and insufficient water keep pump OFF', async () => {
+  const dryDecisionRain = evaluateFarmDecision({
+    moisturePct: 18,
+    sensorValid: true,
+    weather: buildSimulatedWeather('heavy_rain', 'Pune'),
+    cropId: 'cotton',
+    stageId: 'flowering',
+    soilId: 'black'
+  });
+  assert.equal(dryDecisionRain.code, RECOMMENDATION_CODES.WAIT_FOR_RAIN);
+
+  const moistDecision = evaluateFarmDecision({
+    moisturePct: 58,
+    sensorValid: true,
+    weather: buildSimulatedWeather('clear', 'Pune'),
+    cropId: 'cotton',
+    stageId: 'flowering',
+    soilId: 'black'
+  });
+  assert.equal(moistDecision.code, RECOMMENDATION_CODES.MOISTURE_SUFFICIENT);
 
   const dryClear = evaluateFarmDecision({
-    moisturePct: dryTelemetry.moisturePct,
-    sensorValid: dryTelemetry.valid,
-    weather: clearWeather,
+    moisturePct: 18,
+    sensorValid: true,
+    weather: buildSimulatedWeather('clear', 'Pune'),
     cropId: 'cotton',
     stageId: 'flowering',
     soilId: 'black'
   });
-  assert.equal(dryClear.code, RECOMMENDATION_CODES.IRRIGATE_NOW);
 
-  const dryRain = evaluateFarmDecision({
-    moisturePct: dryTelemetry.moisturePct,
-    sensorValid: dryTelemetry.valid,
-    weather: heavyRain,
-    cropId: 'cotton',
-    stageId: 'flowering',
-    soilId: 'black'
+  const wf = new WaterFlowManager({
+    onStateChange: () => {},
+    onPumpControl: async () => {},
+    onLog: () => {}
   });
-  assert.equal(dryRain.code, RECOMMENDATION_CODES.WAIT_FOR_RAIN);
 
-  const moistClear = evaluateFarmDecision({
-    moisturePct: moistTelemetry.moisturePct,
-    sensorValid: moistTelemetry.valid,
-    weather: clearWeather,
-    cropId: 'cotton',
-    stageId: 'flowering',
-    soilId: 'black'
-  });
-  assert.equal(moistClear.code, RECOMMENDATION_CODES.MOISTURE_SUFFICIENT);
+  // Test C & D in Auto mode
+  for (const dec of [dryDecisionRain, moistDecision]) {
+    await wf.evaluateFlow({
+      decision: dec,
+      lakePct: 80,
+      wellPct: 85,
+      operatingMode: 'auto',
+      lakeRefillDurationSec: 6,
+      onLakeRefilled: () => {}
+    });
+    assert.equal(wf.getSnapshot().flowState, FLOW_STATES.IDLE);
+    assert.equal(wf.getSnapshot().pumpRunning, false);
+  }
 
-  const wetDrain = evaluateFarmDecision({
-    moisturePct: wetTelemetry.moisturePct,
-    sensorValid: wetTelemetry.valid,
-    weather: clearWeather,
-    cropId: 'cotton',
-    stageId: 'flowering',
-    soilId: 'black'
+  // Test E: Lake low + Well low
+  await wf.evaluateFlow({
+    decision: dryClear,
+    lakePct: 12,
+    wellPct: 10,
+    operatingMode: 'auto',
+    lakeRefillDurationSec: 6,
+    onLakeRefilled: () => {}
   });
-  assert.equal(wetDrain.code, RECOMMENDATION_CODES.CHECK_DRAINAGE);
-
-  const badSensor = evaluateFarmDecision({
-    moisturePct: invalidTelemetry.moisturePct,
-    sensorValid: invalidTelemetry.valid,
-    weather: clearWeather,
-    cropId: 'cotton',
-    stageId: 'flowering',
-    soilId: 'black'
-  });
-  assert.equal(badSensor.code, RECOMMENDATION_CODES.INSUFFICIENT_DATA);
+  assert.equal(wf.getSnapshot().flowState, FLOW_STATES.INSUFFICIENT_WATER);
+  assert.equal(wf.getSnapshot().pumpRunning, false);
+  wf.clearTimers();
 });
 
-test('Simulation Mode WaterFlowManager still works across all 6 scenarios', async () => {
+test('Test F & Manual Stop: Emergency Stop and Stop Pump halt countdown and prevent auto-restart', async (t) => {
+  t.mock.timers.enable({ apis: ['setInterval'] });
+
+  const dryClear = evaluateFarmDecision({
+    moisturePct: 18,
+    sensorValid: true,
+    weather: buildSimulatedWeather('clear', 'Pune'),
+    cropId: 'cotton',
+    stageId: 'flowering',
+    soilId: 'black'
+  });
+
+  const pumpEvents = [];
+  const wf = new WaterFlowManager({
+    onStateChange: () => {},
+    onPumpControl: async (on, reason) => pumpEvents.push({ on, reason }),
+    onLog: () => {}
+  });
+
+  await wf.evaluateFlow({
+    decision: dryClear,
+    lakePct: 80,
+    wellPct: 85,
+    operatingMode: 'auto',
+    lakeRefillDurationSec: 6,
+    onLakeRefilled: () => {}
+  });
+  assert.equal(wf.getSnapshot().flowState, FLOW_STATES.IRRIGATING);
+
+  // Manual Stop
+  await wf.stopManually({ userInitiated: true });
+  assert.equal(wf.getSnapshot().flowState, FLOW_STATES.STOPPED_BY_FARMER);
+  assert.equal(wf.getSnapshot().pumpRunning, false);
+  assert.equal(pumpEvents.at(-1).on, false);
+
+  // Re-trigger via farmer approval, then trigger Emergency Stop
+  await wf.approveAndStartIrrigation();
+  assert.equal(wf.getSnapshot().flowState, FLOW_STATES.IRRIGATING);
+  await wf.triggerEmergencyStop();
+  assert.equal(wf.getSnapshot().flowState, FLOW_STATES.EMERGENCY_STOPPED);
+  assert.equal(wf.getSnapshot().pumpRunning, false);
+  assert.equal(pumpEvents.at(-1).on, false);
+
+  // New evaluations cannot start pump while emergency lock is active
+  await wf.evaluateFlow({
+    decision: dryClear,
+    lakePct: 80,
+    wellPct: 85,
+    operatingMode: 'auto',
+    lakeRefillDurationSec: 6,
+    onLakeRefilled: () => {}
+  });
+  assert.equal(wf.getSnapshot().flowState, FLOW_STATES.EMERGENCY_STOPPED);
+  assert.equal(wf.getSnapshot().pumpRunning, false);
+  wf.clearTimers();
+});
+
+test('Simulation Mode WaterFlowManager preserves all 6 exhibition scenarios', async () => {
   for (const sc of DEMO_SCENARIOS) {
     const dec = evaluateFarmDecision({
       moisturePct: sc.moisturePct,
@@ -104,7 +314,6 @@ test('Simulation Mode WaterFlowManager still works across all 6 scenarios', asyn
       lakePct: sc.lakePct,
       wellPct: sc.wellPct,
       operatingMode: 'auto',
-      irrigationDurationSec: 3,
       lakeRefillDurationSec: 3,
       onLakeRefilled: () => {}
     });
