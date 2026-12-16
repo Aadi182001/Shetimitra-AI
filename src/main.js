@@ -31,11 +31,16 @@ const state = {
   // Primary Application Mode: 'sim' (Simulation Mode - default) | 'hw' (Hardware Mode)
   sensorSourceMode: 'sim',
   arduinoConnected: false,
+  arduinoPortLabel: '',
+  hwError: '',
+  hwAlert: null,
+  hwLastEvent: null,
   hwSensor: {
     raw: null,
     moisturePct: null,
     valid: false,
-    hwPumpOn: false,
+    hwPumpOn: null,
+    arduinoState: null,
     receivedAt: 0
   },
 
@@ -45,13 +50,16 @@ const state = {
   simWellPct: 85,
   activeScenarioId: null,
 
-  // Weather Data (Live Open-Meteo or Simulated preset in Simulation Mode)
+  // Weather Data (Live Open-Meteo or Simulated preset in Simulation Mode; Demo preset only in Hardware Mode)
   weatherPreset: 'live', // 'live' | 'clear' | 'light_rain' | 'heavy_rain'
+  hwWeatherPreset: 'clear', // 'clear' | 'light_rain' | 'heavy_rain'
   liveWeather: null,
   weatherError: '',
   currentDecision: null,
   pumpCommandedOn: false
 };
+
+let hwStalenessTimer = null;
 
 // ============================================================================
 // DOM Helper & Console Logger
@@ -75,24 +83,68 @@ function logEvent(message, level = 'info') {
 const serialService = new ArduinoSerialService({
   onSensorData: (data) => {
     state.hwSensor = data;
+    state.hwError = '';
     if (state.sensorSourceMode === 'hw') {
       runEvaluationAndRender();
     }
   },
-  onStatusChange: (connected) => {
+  onEvent: (evt) => {
+    const timeStr = new Date(evt.receivedAt).toLocaleTimeString([], {
+      hour: '2-digit',
+      minute: '2-digit',
+      second: '2-digit'
+    });
+    state.hwLastEvent = { type: evt.type, timeStr };
+    if (evt.type === 'PUMP_STARTED') {
+      state.hwSensor.hwPumpOn = true;
+    } else if (evt.type === 'PUMP_STOPPED') {
+      state.hwSensor.hwPumpOn = false;
+    }
+    if (state.sensorSourceMode === 'hw') {
+      renderAll();
+    }
+  },
+  onAlert: (alertObj) => {
+    state.hwAlert = alertObj;
+    if (state.sensorSourceMode === 'hw') {
+      renderAll();
+    }
+  },
+  onStatusChange: (connected, meta = {}) => {
     state.arduinoConnected = connected;
+    state.arduinoPortLabel = meta.portLabel || '';
     if (connected) {
-      // Hardware safety: never auto-start pump on connect/reconnect
+      state.hwError = '';
+      state.hwAlert = null;
+      state.hwLastEvent = null;
+      // Hardware safety: never auto-start simulation on connect/reconnect
       waterFlow.engageReconnectSafetyLock();
     } else {
       state.pumpCommandedOn = false;
-      state.hwSensor.valid = false;
+      state.hwSensor = {
+        raw: null,
+        moisturePct: null,
+        valid: false,
+        hwPumpOn: null,
+        arduinoState: null,
+        receivedAt: 0
+      };
       waterFlow.stopManually().catch(() => {});
     }
-    renderAll();
+    if (state.sensorSourceMode === 'hw') {
+      runEvaluationAndRender();
+    } else {
+      renderAll();
+    }
   },
   onMessage: (msg) => logEvent(msg, 'info'),
-  onError: (errMsg) => logEvent(errMsg, 'danger')
+  onError: (errMsg) => {
+    state.hwError = errMsg;
+    logEvent(errMsg, 'danger');
+    if (state.sensorSourceMode === 'hw') {
+      renderAll();
+    }
+  }
 });
 
 const waterFlow = new WaterFlowManager({
@@ -101,16 +153,9 @@ const waterFlow = new WaterFlowManager({
   },
   onPumpControl: async (turnOn, reason) => {
     state.pumpCommandedOn = turnOn;
-    // Strict restriction: never send physical pump commands in Simulation Mode
-    if (state.sensorSourceMode === 'hw' && state.arduinoConnected) {
-      try {
-        await serialService.sendCommand(turnOn ? 'PUMP:ON' : 'PUMP:OFF');
-      } catch (err) {
-        logEvent(`Serial command failed: ${err.message}`, 'danger');
-      }
-    } else if (turnOn) {
-      logEvent(`Simulated Motor ON (${reason})`, 'info');
-    }
+    // CRITICAL SAFETY: Motor runs in simulation ONLY in this milestone.
+    // Do NOT transmit PUMP:ON or PUMP:OFF commands to Arduino.
+    logEvent(`Simulated Motor ${turnOn ? 'ON' : 'OFF'} (${reason})`, 'info');
     renderWaterAndMotor();
   },
   onLog: (msg, level) => logEvent(msg, level)
@@ -137,7 +182,11 @@ function persistSettings() {
 }
 
 function getActiveWeather() {
-  if (state.sensorSourceMode === 'sim' && state.weatherPreset !== 'live') {
+  // Hardware Mode MUST use demonstration weather only (never live API data)
+  if (state.sensorSourceMode === 'hw') {
+    return buildSimulatedWeather(state.hwWeatherPreset, state.locationQuery || 'Farm');
+  }
+  if (state.weatherPreset !== 'live') {
     return buildSimulatedWeather(state.weatherPreset, state.locationQuery || 'Demo Farm');
   }
   if (state.liveWeather) {
@@ -146,24 +195,60 @@ function getActiveWeather() {
   return buildSimulatedWeather('clear', state.locationQuery || 'Farm');
 }
 
+function startHwStalenessWatcher() {
+  stopHwStalenessWatcher();
+  let lastStaleState = false;
+  hwStalenessTimer = setInterval(() => {
+    if (state.sensorSourceMode === 'hw' && state.arduinoConnected && state.hwSensor.receivedAt > 0) {
+      const stale = Date.now() - state.hwSensor.receivedAt >= 6000;
+      if (stale && !lastStaleState) {
+        lastStaleState = true;
+        runEvaluationAndRender();
+      } else if (!stale) {
+        lastStaleState = false;
+      }
+    } else {
+      lastStaleState = false;
+    }
+  }, 1500);
+}
+
+function stopHwStalenessWatcher() {
+  if (hwStalenessTimer) {
+    clearInterval(hwStalenessTimer);
+    hwStalenessTimer = null;
+  }
+}
+
 function getActiveMoistureInput() {
   if (state.sensorSourceMode === 'hw') {
-    const isFresh =
-      state.arduinoConnected &&
-      state.hwSensor.valid &&
-      Date.now() - state.hwSensor.receivedAt < 6000;
+    const hasReceived = state.hwSensor.receivedAt > 0;
+    const isFresh = state.arduinoConnected && hasReceived && Date.now() - state.hwSensor.receivedAt < 6000;
+    const isValid = isFresh && state.hwSensor.valid;
     return {
       isLive: true,
-      moisturePct: isFresh ? state.hwSensor.moisturePct : null,
-      sensorValid: isFresh,
-      raw: isFresh ? state.hwSensor.raw : null
+      connected: state.arduinoConnected,
+      hasReceived,
+      isFresh,
+      moisturePct: isValid ? state.hwSensor.moisturePct : null,
+      sensorValid: isValid,
+      raw: isFresh ? state.hwSensor.raw : null,
+      hwPumpOn: isFresh ? state.hwSensor.hwPumpOn : null,
+      arduinoState: isFresh ? state.hwSensor.arduinoState : null,
+      receivedAt: state.hwSensor.receivedAt
     };
   }
   return {
     isLive: false,
+    connected: false,
+    hasReceived: false,
+    isFresh: true,
     moisturePct: state.simMoisturePct,
     sensorValid: true,
-    raw: null
+    raw: null,
+    hwPumpOn: null,
+    arduinoState: null,
+    receivedAt: 0
   };
 }
 
@@ -189,22 +274,26 @@ async function runEvaluationAndRender({ resetCycle = false } = {}) {
 
   state.currentDecision = decision;
 
-  await waterFlow.evaluateFlow({
-    decision,
-    lakePct: state.simLakePct,
-    wellPct: state.simWellPct,
-    operatingMode: state.operatingMode,
-    irrigationDurationSec: state.irrigationDurationSec,
-    lakeRefillDurationSec: state.lakeRefillDurationSec,
-    onLakeRefilled: () => {
-      state.simWellPct = Math.max(0, state.simWellPct - 40);
-      state.simLakePct = Math.min(100, Math.max(70, state.simLakePct + 60));
-      el('slider-lake').value = String(state.simLakePct);
-      el('slider-well').value = String(state.simWellPct);
-      renderWaterAndMotor();
-      renderDemoSection();
-    }
-  });
+  // In Simulation Mode, run WaterFlowManager state machine.
+  // In Hardware Mode, Arduino firmware owns physical relay control (read-only telemetry).
+  if (state.sensorSourceMode === 'sim') {
+    await waterFlow.evaluateFlow({
+      decision,
+      lakePct: state.simLakePct,
+      wellPct: state.simWellPct,
+      operatingMode: state.operatingMode,
+      irrigationDurationSec: state.irrigationDurationSec,
+      lakeRefillDurationSec: state.lakeRefillDurationSec,
+      onLakeRefilled: () => {
+        state.simWellPct = Math.max(0, state.simWellPct - 40);
+        state.simLakePct = Math.min(100, Math.max(70, state.simLakePct + 60));
+        el('slider-lake').value = String(state.simLakePct);
+        el('slider-well').value = String(state.simWellPct);
+        renderWaterAndMotor();
+        renderDemoSection();
+      }
+    });
+  }
 
   renderAll();
 }
@@ -232,6 +321,9 @@ function renderStaticLanguageLabels() {
 
   // Hardware Bar
   el('txt-hw-panel-title').textContent = t('hardwarePanelTitle');
+  el('txt-arduino-conn-label').textContent = t('arduinoConnLabel');
+  el('txt-hw-port-label').textContent = t('hwPortLabel');
+  el('txt-hw-livedata-label').textContent = t('hwLiveDataLabel');
   el('txt-emergency-stop').textContent = t('emergencyStop');
   el('txt-emergency-banner').textContent = t('emergencyActiveBanner');
   el('txt-clear-emergency').textContent = t('clearEmergencyStop');
@@ -261,12 +353,27 @@ function renderStaticLanguageLabels() {
 
   // Moisture & Weather
   el('txt-moisture-title').textContent = t('cardMoistureTitle');
+  el('txt-live-raw-label').textContent = t('liveRawLabel');
+  el('txt-hw-sensor-status-label').textContent = t('hwSensorStatusLabel');
+  el('txt-hw-reading-label').textContent = t('hwReadingLabel');
+  el('txt-hw-pump-status-label').textContent = t('hwPumpStatusLabel');
+  el('txt-hw-state-label').textContent = t('hwStateLabel');
+  el('txt-hw-last-received-label').textContent = t('hwLastReceivedLabel');
   el('txt-weather-title').textContent = t('cardWeatherTitle');
   el('txt-updated-label').textContent = t('forecastUpdatedLabel');
+  el('txt-hw-weather-label').textContent = t('hwWeatherLabel');
+  el('txt-hw-weather-hint').textContent = t('hwWeatherHint');
   el('txt-temp-label').textContent = t('tempLabel');
   el('txt-humidity-label').textContent = t('humidityLabel');
   el('txt-rain-prob-label').textContent = t('rainProbLabel');
   el('txt-rain-amount-label').textContent = t('rainAmountLabel');
+
+  const hwOpts = el('select-hw-weather').options;
+  if (hwOpts.length >= 3) {
+    hwOpts[0].textContent = t('weatherClear');
+    hwOpts[1].textContent = t('weatherLight');
+    hwOpts[2].textContent = t('weatherHeavy');
+  }
 
   // AI Card
   el('txt-ai-title').textContent = t('cardAiTitle');
@@ -284,6 +391,7 @@ function renderStaticLanguageLabels() {
 
   el('txt-motor-card-title').textContent = t('motorCardTitle');
   el('txt-timer-label').textContent = t('timerLabel');
+  el('txt-hw-event-label').textContent = t('hwPumpEventLabel');
   el('txt-approve-btn').textContent = t('approvePumpBtn');
   el('txt-stop-btn').textContent = t('stopPumpBtn');
   el('txt-rerun-btn').textContent = t('rerunCycleBtn');
@@ -314,21 +422,61 @@ function renderModeVisibility() {
   el('btn-app-sim').classList.toggle('active', !isHw);
   el('btn-app-hw').classList.toggle('active', isHw);
 
-  // Hardware panel appears ONLY in Hardware Mode; Demo Controls appear ONLY in Simulation Mode
+  // Hardware panel & Hardware-mode weather selector appear ONLY in Hardware Mode; Demo Controls appear ONLY in Simulation Mode
   el('hardware-panel').classList.toggle('hidden', !isHw);
+  el('hw-telemetry-grid').classList.toggle('hidden', !isHw);
+  el('hw-weather-controls').classList.toggle('hidden', !isHw);
   el('demo-controls-panel').classList.toggle('hidden', isHw);
+  el('btn-fetch-weather').disabled = isHw;
 
   // Arduino connection status (Hardware Mode)
   const connTxt = el('txt-connect-arduino');
   const connPill = el('arduino-conn-pill');
+  const portWrap = el('hw-port-wrap');
+  const liveDataPill = el('hw-livedata-pill');
+
   if (state.arduinoConnected) {
     connTxt.textContent = t('disconnectArduino');
     connPill.textContent = t('serialConnected');
     connPill.className = 'badge badge-live';
+    portWrap.classList.remove('hidden');
+    el('val-hw-port').textContent = state.arduinoPortLabel || 'Selected Arduino USB device';
+
+    const sensor = getActiveMoistureInput();
+    if (sensor.isFresh) {
+      liveDataPill.textContent = t('liveDataReceiving');
+      liveDataPill.className = 'badge badge-live';
+    } else if (sensor.hasReceived) {
+      liveDataPill.textContent = t('liveDataStale');
+      liveDataPill.className = 'badge badge-danger';
+    } else {
+      liveDataPill.textContent = t('liveDataWaiting');
+      liveDataPill.className = 'badge badge-sim';
+    }
   } else {
     connTxt.textContent = t('connectArduino');
     connPill.textContent = t('serialDisconnected');
     connPill.className = 'badge badge-neutral';
+    portWrap.classList.add('hidden');
+    liveDataPill.textContent = t('liveDataDisconnected');
+    liveDataPill.className = 'badge badge-neutral';
+  }
+
+  // Inline error & alert banners
+  const errBanner = el('hw-error-banner');
+  if (isHw && state.hwError) {
+    errBanner.textContent = state.hwError;
+    errBanner.classList.remove('hidden');
+  } else {
+    errBanner.classList.add('hidden');
+  }
+
+  const alertBanner = el('hw-alert-banner');
+  if (isHw && state.hwAlert) {
+    el('val-hw-alert-text').textContent = `⚠️ ALERT: ${state.hwAlert.code}`;
+    alertBanner.classList.remove('hidden');
+  } else {
+    alertBanner.classList.add('hidden');
   }
 
   const snap = waterFlow.getSnapshot();
@@ -391,8 +539,27 @@ function renderMoistureCard() {
   const decision = state.currentDecision;
 
   const srcBadge = el('badge-sensor-source');
-  srcBadge.textContent = sensor.isLive ? t('liveBadge') : t('simulatedBadge');
-  srcBadge.className = `badge ${sensor.isLive ? 'badge-live' : 'badge-sim'}`;
+  const pulseDot = el('live-pulse-dot');
+
+  if (sensor.isLive) {
+    if (sensor.sensorValid) {
+      srcBadge.textContent = t('liveBadge');
+      srcBadge.className = 'badge badge-live';
+      pulseDot.classList.remove('hidden');
+    } else if (sensor.connected && sensor.isFresh) {
+      srcBadge.textContent = t('sensorInvalidStatus');
+      srcBadge.className = 'badge badge-danger';
+      pulseDot.classList.add('hidden');
+    } else {
+      srcBadge.textContent = t('sensorDisconnectedStatus');
+      srcBadge.className = 'badge badge-danger';
+      pulseDot.classList.add('hidden');
+    }
+  } else {
+    srcBadge.textContent = t('simulatedBadge');
+    srcBadge.className = 'badge badge-sim';
+    pulseDot.classList.add('hidden');
+  }
 
   const pctEl = el('val-moisture-pct');
   const barEl = el('bar-moisture');
@@ -401,7 +568,10 @@ function renderMoistureCard() {
   if (!sensor.sensorValid || sensor.moisturePct === null) {
     pctEl.textContent = '--%';
     barEl.style.width = '0%';
-    statusEl.textContent = t('moistureUnknown');
+    statusEl.textContent =
+      sensor.isLive && sensor.connected && sensor.isFresh
+        ? t('sensorInvalidStatus')
+        : t('moistureUnknown');
     statusEl.className = 'status-pill status-unknown';
   } else {
     pctEl.textContent = `${sensor.moisturePct}%`;
@@ -420,7 +590,31 @@ function renderMoistureCard() {
     }
   }
 
-  // Technical details inside Advanced Settings
+  // Live telemetry grid in Hardware Mode + Technical Details
+  const rawDisplay = sensor.isLive && sensor.raw !== null ? String(sensor.raw) : '--';
+  el('val-live-raw-adc').textContent = rawDisplay;
+  el('val-hw-sensor-status').textContent = !sensor.connected
+    ? 'DISCONNECTED'
+    : sensor.isFresh
+      ? 'CONNECTED'
+      : 'STALE';
+  el('val-hw-reading-validity').textContent = !sensor.isFresh
+    ? '--'
+    : sensor.sensorValid
+      ? t('readingValid')
+      : t('readingInvalid');
+  el('val-hw-pump-status').textContent =
+    sensor.hwPumpOn === true ? 'ON' : sensor.hwPumpOn === false ? 'OFF' : '--';
+  el('val-hw-arduino-state').textContent = sensor.arduinoState || '--';
+  el('val-hw-last-received').textContent =
+    sensor.receivedAt > 0
+      ? new Date(sensor.receivedAt).toLocaleTimeString([], {
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit'
+        })
+      : '--';
+
   el('val-tech-thresholds').textContent = `< ${decision?.dryThreshold ?? 35}% / ≥ ${decision?.wetThreshold ?? 72}%`;
   el('val-raw-adc').textContent =
     sensor.isLive && sensor.raw !== null ? String(sensor.raw) : t('techNotConnected');
@@ -432,6 +626,7 @@ function renderWeatherCard() {
   badge.textContent = weather.isSimulated ? t('simulatedWeatherBadge') : t('liveWeatherBadge');
   badge.className = `badge ${weather.isSimulated ? 'badge-sim' : 'badge-live'}`;
 
+  el('select-hw-weather').value = state.hwWeatherPreset;
   el('val-weather-location').textContent = weather.locationName;
   el('val-weather-updated').textContent = weather.lastUpdated;
 
@@ -483,6 +678,8 @@ function renderDecisionCard() {
 function renderWaterAndMotor() {
   const snap = waterFlow.getSnapshot();
   const d = state.currentDecision;
+  const isHw = state.sensorSourceMode === 'hw';
+  const sensor = getActiveMoistureInput();
 
   // Well & Lake visuals (always simulated)
   el('fill-well').style.height = `${state.simWellPct}%`;
@@ -497,7 +694,60 @@ function renderWaterAndMotor() {
   el('badge-lake-status').textContent = lakeOk ? t('sufficientWater') : t('lowWater');
   el('badge-lake-status').className = `badge ${lakeOk ? 'badge-live' : 'badge-danger'}`;
 
-  // Animated pipes
+  const motorTypeBadge = el('lbl-motor-type');
+  const motorBadge = el('badge-motor-status');
+  const timerWrap = el('timer-readout-wrap');
+  const eventWrap = el('hw-event-wrap');
+  const msgEl = el('val-water-status-msg');
+  const approveBtn = el('btn-approve-pump');
+  const stopBtn = el('btn-stop-pump');
+  const rerunBtn = el('btn-rerun-cycle');
+
+  approveBtn.classList.add('hidden');
+  stopBtn.classList.add('hidden');
+  rerunBtn.classList.add('hidden');
+
+  if (isHw) {
+    // Hardware Mode: display actual Arduino pump status (read-only telemetry)
+    const hwPumpOn = sensor.isFresh && sensor.hwPumpOn === true;
+    el('pipe-well-lake').classList.remove('flowing');
+    el('pipe-lake-crop').classList.toggle('flowing', hwPumpOn);
+    el('plot-visual').classList.toggle('irrigating', hwPumpOn);
+    el('countdown-refill').classList.add('hidden');
+    el('countdown-irrigate').classList.add('hidden');
+
+    motorTypeBadge.textContent = t('physicalPumpLabel');
+    motorTypeBadge.className = 'badge badge-live';
+
+    motorBadge.textContent = hwPumpOn ? t('pumpOn') : t('pumpOff');
+    motorBadge.className = `motor-pill ${hwPumpOn ? 'motor-on' : 'motor-off'}`;
+
+    timerWrap.classList.add('hidden');
+    eventWrap.classList.remove('hidden');
+    el('val-hw-event').textContent = state.hwLastEvent
+      ? `${state.hwLastEvent.type} (${state.hwLastEvent.timeStr})`
+      : t('hwNoEventYet');
+
+    if (!sensor.connected || !sensor.isFresh) {
+      msgEl.textContent = t('hwPumpDisconnectedMsg');
+      el('val-plot-status').textContent = t('plotStandby');
+    } else if (state.hwAlert) {
+      msgEl.textContent = `⚠️ ALERT: ${state.hwAlert.code}`;
+      el('val-plot-status').textContent = t('plotLocked');
+    } else if (hwPumpOn) {
+      msgEl.textContent = t('hwPumpOnMsg');
+      el('val-plot-status').textContent = t('plotIrrigating');
+    } else {
+      msgEl.textContent = t('hwPumpOffMsg');
+      el('val-plot-status').textContent = t('plotStandby');
+    }
+    return;
+  }
+
+  // Simulation Mode: WaterFlowManager animations & timer controls
+  timerWrap.classList.remove('hidden');
+  eventWrap.classList.add('hidden');
+
   const isRefilling = snap.flowState === FLOW_STATES.REFILLING_LAKE;
   const isIrrigating = snap.flowState === FLOW_STATES.IRRIGATING;
 
@@ -517,13 +767,9 @@ function renderWaterAndMotor() {
     irrTimerEl.textContent = `⏱ ${snap.remainingSec}${t('secondsLeft')}`;
   }
 
-  // Motor Card
-  const isHw = state.sensorSourceMode === 'hw';
-  const motorTypeBadge = el('lbl-motor-type');
-  motorTypeBadge.textContent = isHw ? t('physicalPumpLabel') : t('simMotorLabel');
-  motorTypeBadge.className = `badge ${isHw ? 'badge-live' : 'badge-sim'}`;
+  motorTypeBadge.textContent = t('simMotorLabel');
+  motorTypeBadge.className = 'badge badge-sim';
 
-  const motorBadge = el('badge-motor-status');
   motorBadge.textContent = isIrrigating ? t('pumpOn') : t('pumpOff');
   motorBadge.className = `motor-pill ${isIrrigating ? 'motor-on' : 'motor-off'}`;
 
@@ -535,16 +781,6 @@ function renderWaterAndMotor() {
   } else {
     timerVal.textContent = `${state.irrigationDurationSec}${t('secondsConfigured')}`;
   }
-
-  // Status message & buttons
-  const msgEl = el('val-water-status-msg');
-  const approveBtn = el('btn-approve-pump');
-  const stopBtn = el('btn-stop-pump');
-  const rerunBtn = el('btn-rerun-cycle');
-
-  approveBtn.classList.add('hidden');
-  stopBtn.classList.add('hidden');
-  rerunBtn.classList.add('hidden');
 
   if (snap.flowState === FLOW_STATES.EMERGENCY_STOPPED) {
     msgEl.textContent = t('emergencyActiveBanner');
@@ -625,10 +861,16 @@ async function applyScenario(sc) {
 async function handleWeatherFetch() {
   const query = el('input-location').value.trim();
   state.locationQuery = query || 'Pune';
-  state.weatherPreset = 'live';
   state.weatherError = '';
   persistSettings();
 
+  // Hardware Mode must NOT fetch live weather API data
+  if (state.sensorSourceMode === 'hw') {
+    await runEvaluationAndRender();
+    return;
+  }
+
+  state.weatherPreset = 'live';
   try {
     const data = await fetchWeatherForLocation(state.locationQuery);
     state.liveWeather = data;
@@ -643,6 +885,7 @@ async function handleWeatherFetch() {
 async function switchToSimulationMode() {
   if (state.sensorSourceMode === 'sim') return;
   state.sensorSourceMode = 'sim';
+  stopHwStalenessWatcher();
   await waterFlow.stopManually();
   // Ensure emergency hardware lock doesn't freeze Simulation Mode demos
   if (waterFlow.getSnapshot().flowState === FLOW_STATES.EMERGENCY_STOPPED) {
@@ -654,17 +897,14 @@ async function switchToSimulationMode() {
 async function switchToHardwareMode() {
   if (state.sensorSourceMode === 'hw') return;
   state.sensorSourceMode = 'hw';
-  state.weatherPreset = 'live';
   state.activeScenarioId = null;
+  state.weatherError = '';
   await waterFlow.stopManually();
   if (state.arduinoConnected) {
     waterFlow.engageReconnectSafetyLock();
   }
-  if (!state.liveWeather) {
-    await handleWeatherFetch();
-  } else {
-    await runEvaluationAndRender({ resetCycle: true });
-  }
+  startHwStalenessWatcher();
+  await runEvaluationAndRender({ resetCycle: true });
 }
 
 function bindEvents() {
@@ -685,15 +925,24 @@ function bindEvents() {
       await serialService.disconnect();
       return;
     }
+    state.hwError = '';
     try {
       await serialService.connect();
       state.sensorSourceMode = 'hw';
-      state.weatherPreset = 'live';
+      state.weatherError = '';
+      startHwStalenessWatcher();
       await runEvaluationAndRender();
     } catch (err) {
+      state.hwError = err.message;
       logEvent(`Arduino connect failed: ${err.message}`, 'danger');
-      alert(err.message);
+      renderAll();
     }
+  });
+
+  el('select-hw-weather').addEventListener('change', async (e) => {
+    state.hwWeatherPreset = e.target.value;
+    await waterFlow.resetForScenario();
+    await runEvaluationAndRender({ resetCycle: true });
   });
 
   el('btn-emergency-stop').addEventListener('click', () => {

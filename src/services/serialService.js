@@ -1,76 +1,264 @@
 /**
- * Web Serial API Manager for Arduino UNO R3 (ShetiMitra_Controller.ino).
+ * Web Serial API Manager for Arduino UNO R3.
  *
- * SAFETY PRINCIPLES:
- * - Pump is explicitly commanded OFF upon connection and before disconnection.
- * - Periodic PING heartbeat keeps Arduino safety watchdog satisfied while connected.
- * - No automatic pump restart on reconnect.
+ * TELEMETRY & SAFETY PRINCIPLES:
+ * - Reads real soil moisture & relay telemetry over USB Serial at 9600 baud.
+ * - Parses SENSOR, EVENT, ALERT, SAFETY, and STATUS/startup messages cleanly.
+ * - Software-level restriction BLOCKS all PUMP:ON / PUMP:OFF commands.
+ * - Ensures single-open lock protection and complete reader/port cleanup.
  */
 
+/**
+ * Pure line parser for Arduino serial telemetry.
+ * Exported for unit testing and reuse.
+ *
+ * Supported formats:
+ *   SENSOR:RAW=406,PCT=88,VALID=1,PUMP=OFF,STATE=MOISTURE_OK
+ *   EVENT:PUMP_STARTED
+ *   EVENT:PUMP_STOPPED
+ *   ALERT:PUMP_TIMEOUT_LOCKOUT_RESET_ARDUINO_TO_CLEAR
+ *   SAFETY:...
+ *   STATUS:... / startup text
+ */
+export function parseSerialLine(rawLine, now = Date.now()) {
+  const line = String(rawLine || '').trim();
+  if (!line) return null;
+
+  if (line.startsWith('SENSOR:')) {
+    const body = line.slice('SENSOR:'.length).trim();
+    if (!body) {
+      return { kind: 'malformed', rawLine: line, receivedAt: now };
+    }
+
+    const pairs = body.split(',');
+    const parsed = {};
+    for (const pair of pairs) {
+      const eqIdx = pair.indexOf('=');
+      if (eqIdx <= 0) continue;
+      const k = pair.slice(0, eqIdx).trim().toUpperCase();
+      const v = pair.slice(eqIdx + 1).trim();
+      if (k && v !== '') {
+        parsed[k] = v;
+      }
+    }
+
+    const hasRaw = parsed.RAW !== undefined && /^-?\d+(\.\d+)?$/.test(parsed.RAW);
+    const hasPct = parsed.PCT !== undefined && /^-?\d+(\.\d+)?$/.test(parsed.PCT);
+    const rawNum = hasRaw ? Number(parsed.RAW) : NaN;
+    const pctNum = hasPct ? Number(parsed.PCT) : NaN;
+
+    const rawInRange = Number.isFinite(rawNum) && rawNum >= 0 && rawNum <= 1023;
+    const pctInRange = Number.isFinite(pctNum) && pctNum >= 0 && pctNum <= 100;
+    const validFlag = parsed.VALID === '1';
+    const valid = validFlag && rawInRange && pctInRange;
+
+    let hwPumpOn = null;
+    if (parsed.PUMP === 'ON') hwPumpOn = true;
+    else if (parsed.PUMP === 'OFF') hwPumpOn = false;
+
+    const arduinoState = parsed.STATE || null;
+
+    return {
+      kind: 'sensor',
+      raw: rawInRange ? Math.round(rawNum) : null,
+      moisturePct: valid ? Math.round(pctNum) : null,
+      valid,
+      hwPumpOn,
+      arduinoState,
+      rawLine: line,
+      receivedAt: now
+    };
+  }
+
+  if (line.startsWith('EVENT:')) {
+    const type = line.slice('EVENT:'.length).trim();
+    if (!type) return { kind: 'malformed', rawLine: line, receivedAt: now };
+    return {
+      kind: 'event',
+      type,
+      rawLine: line,
+      receivedAt: now
+    };
+  }
+
+  if (line.startsWith('ALERT:')) {
+    const code = line.slice('ALERT:'.length).trim();
+    if (!code) return { kind: 'malformed', rawLine: line, receivedAt: now };
+    return {
+      kind: 'alert',
+      code,
+      rawLine: line,
+      receivedAt: now
+    };
+  }
+
+  if (line.startsWith('SAFETY:')) {
+    const code = line.slice('SAFETY:'.length).trim();
+    return {
+      kind: 'safety',
+      code: code || line,
+      rawLine: line,
+      receivedAt: now
+    };
+  }
+
+  if (line.startsWith('STATUS:') || line.startsWith('ACK:')) {
+    return {
+      kind: 'status',
+      message: line,
+      rawLine: line,
+      receivedAt: now
+    };
+  }
+
+  return {
+    kind: 'startup_or_text',
+    message: line,
+    rawLine: line,
+    receivedAt: now
+  };
+}
+
+/**
+ * Translates Web Serial DOMExceptions into clear user-facing messages.
+ */
+export function formatSerialError(err) {
+  const name = err?.name || '';
+  const msg = String(err?.message || err || 'Unknown serial error.');
+
+  if (name === 'NotFoundError') {
+    return 'No Arduino port selected. Click Connect Arduino and pick your USB device (e.g., COM7).';
+  }
+  if (name === 'SecurityError' || name === 'NotAllowedError') {
+    return 'Permission denied to access the USB serial port. Please allow serial access in your browser.';
+  }
+  if (
+    name === 'InvalidStateError' ||
+    msg.toLowerCase().includes('already open') ||
+    msg.toLowerCase().includes('in use')
+  ) {
+    return 'Serial port is already occupied by another program (such as Arduino IDE Serial Monitor). Close it and try again.';
+  }
+  if (name === 'NetworkError' || name === 'NotReadableError') {
+    return 'Could not open or read the selected COM port. Check the USB cable, ensure 9600 baud is supported, and verify Arduino is plugged in.';
+  }
+  return msg;
+}
+
 export class ArduinoSerialService {
-  constructor({ onSensorData, onStatusChange, onMessage, onError }) {
+  static PUMP_COMMANDS_DISABLED = true;
+
+  constructor({
+    onSensorData,
+    onEvent,
+    onAlert,
+    onStatusChange,
+    onMessage,
+    onError,
+    enableHeartbeat = false
+  } = {}) {
     this.onSensorData = onSensorData || (() => {});
+    this.onEvent = onEvent || (() => {});
+    this.onAlert = onAlert || (() => {});
     this.onStatusChange = onStatusChange || (() => {});
     this.onMessage = onMessage || (() => {});
     this.onError = onError || (() => {});
+    this.enableHeartbeat = enableHeartbeat;
 
     this.port = null;
+    this.portLabel = '';
     this.reader = null;
     this.writer = null;
     this.isConnected = false;
+    this.isConnecting = false;
     this.keepReading = false;
     this.heartbeatTimer = null;
     this.readLoopPromise = null;
+    this._onPortDisconnect = null;
   }
 
-  static isSupported() {
-    return typeof navigator !== 'undefined' && 'serial' in navigator;
+  static isSupported(serialApi = typeof navigator !== 'undefined' ? navigator.serial : undefined) {
+    return Boolean(serialApi && typeof serialApi.requestPort === 'function');
   }
 
-  async connect() {
-    if (!ArduinoSerialService.isSupported()) {
-      throw new Error('Web Serial API is not supported in this browser. Please use Google Chrome or Microsoft Edge.');
+  static describePort(port) {
+    try {
+      const info = port?.getInfo?.();
+      if (info && (info.usbVendorId !== undefined || info.usbProductId !== undefined)) {
+        const vid = info.usbVendorId !== undefined ? `0x${info.usbVendorId.toString(16).padStart(4, '0')}` : '----';
+        const pid = info.usbProductId !== undefined ? `0x${info.usbProductId.toString(16).padStart(4, '0')}` : '----';
+        return `Arduino USB (${vid}:${pid})`;
+      }
+    } catch {
+      // Ignore getInfo errors
+    }
+    return 'Selected Arduino USB device';
+  }
+
+  async connect(serialApi = typeof navigator !== 'undefined' ? navigator.serial : undefined) {
+    if (!ArduinoSerialService.isSupported(serialApi)) {
+      throw new Error(
+        'Web Serial API is not supported in this browser. Please open ShetiMitra AI in Google Chrome or Microsoft Edge.'
+      );
     }
 
-    if (this.isConnected) return;
+    // Prevent opening multiple readers/ports simultaneously
+    if (this.isConnecting || this.isConnected) {
+      throw new Error('Arduino serial connection is already active or connecting.');
+    }
 
-    this.port = await navigator.serial.requestPort();
-    await this.port.open({ baudRate: 9600 });
+    this.isConnecting = true;
+    try {
+      const port = await serialApi.requestPort();
+      if (!port) {
+        throw new Error('No serial port selected.');
+      }
 
-    this.writer = this.port.writable.getWriter();
-    this.reader = this.port.readable.getReader();
-    this.isConnected = true;
-    this.keepReading = true;
+      if (port.readable?.locked || port.writable?.locked) {
+        throw new Error('Serial port is already occupied by an active reader or writer.');
+      }
 
-    this.onStatusChange(true);
-    this.onMessage('Connected to Arduino UNO R3 at 9600 baud.');
+      await port.open({ baudRate: 9600 });
 
-    // Listen for unexpected USB unplugging
-    this.port.addEventListener('disconnect', () => {
-      this.handleUnexpectedDisconnect();
-    });
+      this.port = port;
+      this.portLabel = ArduinoSerialService.describePort(port);
+      this.reader = port.readable ? port.readable.getReader() : null;
+      this.writer = port.writable ? port.writable.getWriter() : null;
 
-    // Safety: ensure pump is OFF immediately when connecting
-    await this.sendCommand('PUMP:OFF');
+      if (!this.reader) {
+        await this.cleanup();
+        throw new Error('Selected serial port does not provide a readable data stream.');
+      }
 
-    // Start keep-alive heartbeat for Arduino's 5s communication watchdog
-    this.startHeartbeat();
+      this.isConnected = true;
+      this.keepReading = true;
 
-    // Start background serial read loop
-    this.readLoopPromise = this.readLoop();
+      this._onPortDisconnect = () => {
+        this.handleUnexpectedDisconnect();
+      };
+      if (typeof port.addEventListener === 'function') {
+        port.addEventListener('disconnect', this._onPortDisconnect);
+      }
+
+      this.onStatusChange(true, { portLabel: this.portLabel });
+      this.onMessage(`Connected to ${this.portLabel} at 9600 baud.`);
+
+      if (this.enableHeartbeat) {
+        this.startHeartbeat();
+      }
+
+      // Start background serial read loop
+      this.readLoopPromise = this.readLoop();
+    } catch (err) {
+      await this.cleanup({ silentStatus: true });
+      throw new Error(formatSerialError(err));
+    } finally {
+      this.isConnecting = false;
+    }
   }
 
   async disconnect() {
     if (!this.isConnected && !this.port) return;
-
-    // Best-effort safety command before closing port
-    try {
-      if (this.writer) {
-        await this.sendCommand('PUMP:OFF');
-      }
-    } catch {
-      // Ignore write error if already unplugged
-    }
 
     await this.cleanup();
     this.onMessage('Disconnected from Arduino.');
@@ -78,10 +266,11 @@ export class ArduinoSerialService {
 
   async handleUnexpectedDisconnect() {
     await this.cleanup();
-    this.onError('USB connection lost! Arduino safety timer will ensure pump is OFF.');
+    this.onError('Arduino USB cable disconnected or port lost. Dashboard switched to Disconnected / Stale.');
   }
 
-  async cleanup() {
+  async cleanup({ silentStatus = false } = {}) {
+    const wasConnected = this.isConnected || this.port !== null;
     this.keepReading = false;
     this.isConnected = false;
 
@@ -89,6 +278,15 @@ export class ArduinoSerialService {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
     }
+
+    if (this.port && this._onPortDisconnect && typeof this.port.removeEventListener === 'function') {
+      try {
+        this.port.removeEventListener('disconnect', this._onPortDisconnect);
+      } catch {
+        // Ignore listener removal errors
+      }
+    }
+    this._onPortDisconnect = null;
 
     try {
       if (this.reader) {
@@ -119,9 +317,12 @@ export class ArduinoSerialService {
       // Ignore port close errors
     } finally {
       this.port = null;
+      this.portLabel = '';
     }
 
-    this.onStatusChange(false);
+    if (!silentStatus && wasConnected) {
+      this.onStatusChange(false, { portLabel: '' });
+    }
   }
 
   startHeartbeat() {
@@ -134,11 +335,20 @@ export class ArduinoSerialService {
   }
 
   async sendCommand(command) {
+    const cleanCmd = String(command || '').trim();
+    const upperCmd = cleanCmd.toUpperCase();
+
+    // Software-level safety lock: prevent transmitting any PUMP commands
+    if (ArduinoSerialService.PUMP_COMMANDS_DISABLED && upperCmd.startsWith('PUMP:')) {
+      this.onMessage(`Blocked outgoing command "${cleanCmd}" — Arduino owns physical relay control.`);
+      return false;
+    }
+
     if (!this.isConnected || !this.writer) {
       return false;
     }
     const encoder = new TextEncoder();
-    const payload = encoder.encode(`${command.trim()}\n`);
+    const payload = encoder.encode(`${cleanCmd}\n`);
     await this.writer.write(payload);
     return true;
   }
@@ -152,8 +362,13 @@ export class ArduinoSerialService {
         const { value, done } = await this.reader.read();
         if (done) break;
         if (value) {
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split('\n');
+          const text = typeof value === 'string' ? value : decoder.decode(value, { stream: true });
+          buffer += text;
+          // Handle overly long corrupted buffer without newline
+          if (buffer.length > 4096) {
+            buffer = buffer.slice(-1024);
+          }
+          const lines = buffer.split(/\r?\n/);
           buffer = lines.pop() || '';
           for (const rawLine of lines) {
             const line = rawLine.trim();
@@ -165,48 +380,39 @@ export class ArduinoSerialService {
       }
     } catch (err) {
       if (this.keepReading) {
-        this.onError(`Serial read error: ${err.message}`);
+        this.onError(`Serial read error: ${formatSerialError(err)}`);
         await this.cleanup();
       }
     }
   }
 
   parseLine(line) {
-    // Example: SENSOR:RAW=642,PCT=42,VALID=1,PUMP=OFF
-    if (line.startsWith('SENSOR:')) {
-      const body = line.slice('SENSOR:'.length);
-      const pairs = body.split(',');
-      const parsed = {};
+    const parsed = parseSerialLine(line);
+    if (!parsed) return null;
 
-      for (const pair of pairs) {
-        const [k, v] = pair.split('=');
-        if (k && v !== undefined) {
-          parsed[k.trim()] = v.trim();
-        }
-      }
-
-      const raw = Number(parsed.RAW);
-      const pct = Number(parsed.PCT);
-      const valid = parsed.VALID === '1';
-      const hwPumpOn = parsed.PUMP === 'ON';
-
-      this.onSensorData({
-        raw: Number.isFinite(raw) ? raw : null,
-        moisturePct: Number.isFinite(pct) ? pct : null,
-        valid,
-        hwPumpOn,
-        receivedAt: Date.now()
-      });
-      return;
+    if (parsed.kind === 'sensor') {
+      this.onSensorData(parsed);
+      return parsed;
     }
 
-    if (line.startsWith('SAFETY:')) {
-      this.onError(`Arduino Safety Alert: ${line}`);
-      return;
+    if (parsed.kind === 'event') {
+      this.onEvent(parsed);
+      this.onMessage(`Arduino Event: ${parsed.type}`);
+      return parsed;
     }
 
-    if (line.startsWith('ACK:') || line.startsWith('STATUS:')) {
-      this.onMessage(`Arduino: ${line}`);
+    if (parsed.kind === 'alert' || parsed.kind === 'safety') {
+      this.onAlert(parsed);
+      this.onError(`Arduino Alert: ${parsed.code}`);
+      return parsed;
     }
+
+    if (parsed.kind === 'malformed') {
+      this.onMessage(`Ignored malformed serial line: ${parsed.rawLine}`);
+      return parsed;
+    }
+
+    this.onMessage(`Arduino: ${parsed.message}`);
+    return parsed;
   }
 }

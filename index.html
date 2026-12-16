@@ -34,17 +34,20 @@
       </header>
 
       <main class="container">
-        <!-- Hardware Mode Only: Arduino Connection, Emergency Stop & Safety Info -->
+        <!-- Hardware Mode Only: Arduino Connection, Live Telemetry Status & Alerts -->
         <section id="hardware-panel" class="card hardware-card hidden" aria-label="Arduino Hardware Controls">
           <div class="hardware-row">
             <div class="hardware-status-group">
-              <h2>🔌 <span id="txt-hw-panel-title">Arduino Hardware &amp; Safety</span></h2>
-              <span id="arduino-conn-pill" class="badge badge-neutral">Arduino Not Connected</span>
+              <h2>🔌 <span id="txt-hw-panel-title">Arduino Hardware Connection</span></h2>
+              <span class="hw-conn-wrap">
+                <strong id="txt-arduino-conn-label">Arduino Connection:</strong>
+                <span id="arduino-conn-pill" class="badge badge-neutral">DISCONNECTED</span>
+              </span>
             </div>
 
             <div class="hardware-actions">
               <button id="btn-arduino-connect" class="btn btn-outline-blue" type="button">
-                <span id="txt-connect-arduino">Connect Arduino (USB)</span>
+                <span id="txt-connect-arduino">Connect Arduino</span>
               </button>
               <button id="btn-emergency-stop" class="btn btn-emergency" type="button">
                 🛑 <span id="txt-emergency-stop">EMERGENCY STOP</span>
@@ -52,9 +55,26 @@
             </div>
           </div>
 
+          <div id="hw-meta-strip" class="hw-meta-strip">
+            <span id="hw-port-wrap" class="hidden">
+              <strong id="txt-hw-port-label">Port:</strong>
+              <span id="val-hw-port">Selected Arduino USB device</span>
+            </span>
+            <span>
+              <strong id="txt-hw-livedata-label">Live Data:</strong>
+              <span id="hw-livedata-pill" class="badge badge-neutral">DISCONNECTED</span>
+            </span>
+          </div>
+
+          <div id="hw-error-banner" class="hw-error-banner hidden" role="alert"></div>
+
+          <div id="hw-alert-banner" class="hw-alert-banner hidden" role="alert">
+            <span id="val-hw-alert-text"></span>
+          </div>
+
           <div id="emergency-banner" class="emergency-banner hidden" role="alert">
             <span id="txt-emergency-banner">
-              SAFETY HALT ACTIVE: Physical pump is locked OFF. Clear safety halt before running irrigation.
+              SAFETY HALT ACTIVE: Motor simulation is locked OFF. Clear safety halt before running irrigation.
             </span>
             <button id="btn-clear-emergency" class="btn btn-light-danger" type="button">
               <span id="txt-clear-emergency">Reset Safety Halt</span>
@@ -62,7 +82,7 @@
           </div>
 
           <p class="safety-note" id="txt-hw-safety-note">
-            Safety: Pump connects via MOSFET driver (Pin D8) with separate power supply. Auto-OFF on USB loss (5s) or 60s max runtime.
+            Read-Only Telemetry Mode: Arduino owns physical relay control. Web app receives live sensor, pump, event, and alert data at 9600 baud without sending PUMP commands.
           </p>
         </section>
 
@@ -157,7 +177,10 @@
           <section class="card">
             <div class="card-header-row">
               <h2>🪴 <span id="txt-moisture-title">Soil Moisture</span></h2>
-              <span id="badge-sensor-source" class="badge badge-sim">SIMULATED</span>
+              <div class="sensor-badge-wrap">
+                <span id="live-pulse-dot" class="live-dot hidden" aria-hidden="true"></span>
+                <span id="badge-sensor-source" class="badge badge-sim">SIMULATED</span>
+              </div>
             </div>
 
             <div class="moisture-hero">
@@ -167,6 +190,32 @@
               </div>
               <div class="progress-track" aria-label="Soil Moisture Gauge">
                 <div id="bar-moisture" class="progress-fill" style="width: 22%"></div>
+              </div>
+              <div id="hw-telemetry-grid" class="hw-telemetry-grid hidden">
+                <div class="hw-tele-item">
+                  <small id="txt-live-raw-label">Raw ADC</small>
+                  <strong id="val-live-raw-adc">--</strong>
+                </div>
+                <div class="hw-tele-item">
+                  <small id="txt-hw-sensor-status-label">Sensor Status</small>
+                  <strong id="val-hw-sensor-status">DISCONNECTED</strong>
+                </div>
+                <div class="hw-tele-item">
+                  <small id="txt-hw-reading-label">Reading</small>
+                  <strong id="val-hw-reading-validity">--</strong>
+                </div>
+                <div class="hw-tele-item">
+                  <small id="txt-hw-pump-status-label">Pump Status</small>
+                  <strong id="val-hw-pump-status">--</strong>
+                </div>
+                <div class="hw-tele-item">
+                  <small id="txt-hw-state-label">Arduino State</small>
+                  <strong id="val-hw-arduino-state">--</strong>
+                </div>
+                <div class="hw-tele-item">
+                  <small id="txt-hw-last-received-label">Last Received</small>
+                  <strong id="val-hw-last-received">--</strong>
+                </div>
               </div>
             </div>
           </section>
@@ -181,6 +230,18 @@
             <div class="weather-location-bar">
               <strong id="val-weather-location">Pune, India</strong>
               <small><span id="txt-updated-label">Updated</span>: <span id="val-weather-updated">--</span></small>
+            </div>
+
+            <div id="hw-weather-controls" class="hw-weather-controls hidden">
+              <label id="txt-hw-weather-label" for="select-hw-weather">Demo Weather Condition</label>
+              <select id="select-hw-weather">
+                <option value="clear">Clear weather / No rain (0 mm, 5%)</option>
+                <option value="light_rain">Light rainfall expected (1 mm, 35%)</option>
+                <option value="heavy_rain">Heavy rainfall expected (18 mm, 85%)</option>
+              </select>
+              <small id="txt-hw-weather-hint" class="hw-weather-hint">
+                Hardware Mode uses simulated weather data (live API disabled).
+              </small>
             </div>
 
             <div class="weather-metrics-grid">
@@ -282,15 +343,19 @@
         <section class="card motor-card">
           <div class="card-header-row">
             <h2>⚙️ <span id="txt-motor-card-title">Motor Status &amp; Irrigation Timer</span></h2>
-            <span id="lbl-motor-type" class="badge badge-neutral">Simulated Motor</span>
+            <span id="lbl-motor-type" class="badge badge-sim">SIMULATED MOTOR</span>
           </div>
 
           <div class="motor-status-row">
             <div class="motor-readouts">
               <span id="badge-motor-status" class="motor-pill motor-off">MOTOR OFF</span>
-              <span class="timer-readout">
+              <span id="timer-readout-wrap" class="timer-readout">
                 ⏱ <span id="txt-timer-label">Timer</span>:
                 <strong id="val-motor-timer">10s set</strong>
+              </span>
+              <span id="hw-event-wrap" class="hw-event-chip hidden">
+                <strong id="txt-hw-event-label">Latest Event</strong>:
+                <span id="val-hw-event">No pump events yet</span>
               </span>
             </div>
 
